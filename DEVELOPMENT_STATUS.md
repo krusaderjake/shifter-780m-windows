@@ -86,8 +86,9 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 
 ## Phase 1A — Build foundation (COMPLETE)
 
-- **Implemented + committed at `a7e9f38`** and **pushed** to `origin/windows-port`;
-  local HEAD == remote `windows-port` == `a7e9f38`; working tree clean.
+- **COMPLETE** — build foundation committed at `a7e9f38` and pushed to `origin/windows-port`;
+  current HEAD `a317fe9` (status-doc refinement) == remote `windows-port` ==
+  `a317fe9`; working tree clean.
 - Portable `CMakeLists.txt` (C++20, out-of-source, `find_package(Vulkan REQUIRED)` +
   `glslc`), `scripts/windows/prefight.ps1` (read-only preflight diagnostic) and
   `scripts/windows/build.ps1` (cmake configure + build entry point), plus docs. All source
@@ -102,8 +103,9 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 ## Current milestone and next action
 
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation COMPLETE** — committed at
-  `a7e9f38` and pushed to `windows-port` on the fork; local HEAD == remote `windows-port` ==
-  `a7e9f38`; working tree clean.
+  `a7e9f38` (build foundation) and HEAD `a317fe9` (status-doc refinement) pushed to
+  `windows-port` on the fork; local HEAD == remote `windows-port` == `a317fe9`; working tree
+  clean.
 - **Next action:** Phase 1B — replace the POSIX `mmap` model reads in
   `checkpoint.cpp`/`dspark.cpp`/`exl3_loader.cpp`/`vision.cpp` with `CreateFileMapping` +
   `MapViewOfFile` so the engine compiles and runs natively on Windows. **Phase 2+ and
