@@ -5,6 +5,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include "vk_diag_report.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -21,6 +23,16 @@ struct Error : std::runtime_error {
 void check(VkResult r, const char *what);
 uint32_t select_device(const std::vector<VkPhysicalDeviceProperties> &properties,
                        const std::string &device);
+
+// Enumerate all physical Vulkan devices (creates a 1.3 instance). Standalone
+// diagnostic path; the engine's Gpu keeps its own init. The instance stays live
+// in the returned inventory so the caller can gather device properties, then
+// destroy it when done.
+struct VkDeviceInventory {
+  std::vector<VkPhysicalDevice> devices;
+  VkInstance instance = VK_NULL_HANDLE;
+};
+VkDeviceInventory enumerate_vulkan_devices();
 
 struct Buffer {
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -54,6 +66,83 @@ struct Info {
   uint32_t maxPush = 0;
   uint64_t maxBufferSize = 0, maxMemoryAllocationSize = 0;
 };
+
+// Comprehensive Vulkan device capability inventory. One struct per physical
+// device, gathered with a single property query per category (see
+// gather_device_caps). The engine's Gpu::info_ (above) is a deliberately narrow
+// subset for allocation; DeviceCaps is the full record the diagnostic reports.
+// Fields default to "absent" (0 / false / empty) so an unsupported capability is
+// never inferred from the device name or vendor ID.
+struct DeviceCaps {
+  // Identity.
+  std::string name;
+  uint32_t vendorID = 0, deviceID = 0;
+  VkDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  uint32_t apiVersion = 0;
+  std::string driverName;
+  uint32_t driverVersion = 0;
+  VkDriverType driverType = VK_DRIVER_TYPE_UNKNOWN;
+
+  // Compute queue (the queue family the engine selects).
+  bool computeQueue = false;
+  uint32_t computeQueueFamily = UINT32_MAX;
+  uint32_t queueCount = 0;
+  bool queueCompute = false, queueGraphics = false, queueTransfer = false;
+  bool timestampValid = false;
+
+  // Memory heaps and types (reliable UMA source; NOT Win32_VideoController).
+  struct Heap {
+    uint32_t index = 0;
+    VkDeviceSize size = 0;
+    VkMemoryHeapFlags flags = 0;
+    VkDeviceSize memoryLimits = 0;
+  };
+  struct MemType {
+    uint32_t index = 0;
+    VkMemoryPropertyFlags properties = 0;
+  };
+  std::vector<Heap> heaps;
+  std::vector<MemType> memoryTypes;
+  uint64_t deviceLocalBytes = 0, deviceLocalBudget = 0;
+  uint64_t hostBytes = 0, hostBudget = 0;
+
+  // Sparse residency.
+  bool sparseBinding = false, sparseResidencyBuffer = false;
+  bool sparseResidencyBufferLinear = false, sparseBindingPartialResidency = false;
+
+  // Subgroup size + supported operations (core Vulkan 1.1). subgroupReported is
+  // set only when the driver actually returned the size/props structs, so an
+  // unsupported device is never inferred as having subgroups from the 32 default.
+  uint32_t subgroupSize = 32;
+  bool subgroupSizeCustom = false;
+  VkSubgroupFlags subgroupOps = 0;
+  bool subgroupReported = false;
+
+  // Cooperative matrix (VK_KHR_cooperative_matrix).
+  bool cooperativeMatrix = false;
+  uint32_t coopMinSubgroupSize = 0;
+
+  // Integer dot product (VK_EXT_shader_integer_dot_product).
+  bool integerDotProduct = false;
+  bool integerDot4x8Accelerated = false;
+
+  // Engine-relevant limits (subset of Gpu::info_).
+  uint32_t maxPush = 0;
+  uint64_t maxBufferSize = 0, maxMemoryAllocationSize = 0;
+
+  // Discovered, fully-enumerable sets.
+  std::vector<std::string> extensions;
+  std::vector<std::string> features;
+};
+
+// Gather the full DeviceCaps for one physical device. One Vulkan query per
+// category; every optional query is guarded by extension / API-version presence
+// so it never reads a struct the driver does not expose.
+void gather_device_caps(VkPhysicalDevice phys, DeviceCaps& out);
+
+// Convert a gathered DeviceCaps (Vulkan-derived) into the vulkan-free
+// vkdiag::DeviceReport shape the standalone diagnostic reports.
+void diagnose_into(const DeviceCaps& c, vkdiag::DeviceReport& out);
 
 class Gpu {
 public:

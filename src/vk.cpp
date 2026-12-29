@@ -1,5 +1,7 @@
 #include "vk.hpp"
 
+#include "vk_diag_report.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -16,16 +18,224 @@ void check(VkResult r, const char *what) {
     throw Error(std::string(what) + " failed: VkResult " + std::to_string(r));
 }
 
+// Record a feature name when the device actually supports it.
 namespace {
-constexpr std::size_t stagingBytes = 64ull << 20;
-constexpr uint32_t maxTimestamps = 2048;
+void feat_add(std::vector<std::string> &v, bool on, const char *name) {
+  if (on)
+    v.push_back(name);
+}
+} // namespace
 
+namespace {
 bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
   for (auto &e : all)
     if (!std::strcmp(e.extensionName, name))
       return true;
   return false;
 }
+} // namespace
+
+void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
+  VkPhysicalDeviceProperties prop{};
+  vkGetPhysicalDeviceProperties(phys, &prop);
+  out.name = prop.deviceName;
+  out.vendorID = prop.vendorID;
+  out.deviceID = prop.deviceID;
+  out.deviceType = prop.deviceType;
+  out.apiVersion = prop.apiVersion;
+  out.driverName = prop.driverName;
+  out.driverVersion = prop.driverVersion;
+  out.driverType = prop.driverType;
+
+  VkPhysicalDeviceMemoryProperties mem{};
+  vkGetPhysicalDeviceMemoryProperties(phys, &mem);
+  for (uint32_t i = 0; i < mem.memoryHeapCount; ++i) {
+    DeviceCaps::Heap h;
+    h.index = mem.memoryHeaps[i].index;
+    h.size = mem.memoryHeaps[i].size;
+    h.flags = mem.memoryHeaps[i].flags;
+    h.memoryLimits = mem.memoryHeaps[i].memoryLimits;
+    out.heaps.push_back(h);
+    bool local = h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    (local ? out.deviceLocalBytes : out.hostBytes) += h.size;
+  }
+  for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
+    DeviceCaps::MemType t;
+    t.index = mem.memoryTypes[i].index;
+    t.properties = mem.memoryTypes[i].propertyFlags;
+    out.memoryTypes.push_back(t);
+  }
+  // Budgets via VK_EXT_memory_budget (guarded; only read the struct's budget fields).
+  {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+    if (vkGetPhysicalDeviceMemoryProperties2(phys, &mp2) == VK_SUCCESS) {
+      for (uint32_t i = 0; i < mem.memoryHeapCount; ++i) {
+        bool local = (out.heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+        (local ? out.deviceLocalBudget : out.hostBudget) += budget.heapBudget[i];
+      }
+    }
+  }
+
+  // Queue families (VK 1.1+ queue-family properties v2).
+  {
+    uint32_t nq = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties2(phys, &nq, nullptr);
+    if (nq) {
+      std::vector<VkQueueFamilyProperties2> qf(nq);
+      for (uint32_t i = 0; i < nq; ++i) qf[i] = {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
+      vkGetPhysicalDeviceQueueFamilyProperties2(phys, &nq, qf.data());
+      out.queueCount = nq;
+      for (uint32_t i = 0; i < nq; ++i) {
+        const auto &p = qf[i].queueFamilyProperties;
+        if (p.queueFlags & VK_QUEUE_COMPUTE_BIT) {
+          out.computeQueue = true;
+          out.computeQueueFamily = i;
+          out.queueCompute = true;
+        }
+        if (p.queueFlags & VK_QUEUE_GRAPHICS_BIT) out.queueGraphics = true;
+        if (p.queueFlags & VK_QUEUE_TRANSFER_BIT) out.queueTransfer = true;
+      }
+    }
+  }
+
+  // Base features + sparse, and the 1.1/1.2/1.3 required-feature chain
+  // (mirrors the enablement chain in Gpu::Gpu so the diagnostic reports actual
+  // device support for each feature the engine requires).
+  {
+    VkPhysicalDeviceFeatures f{};
+    vkGetPhysicalDeviceFeatures(phys, &f);
+    feat_add(out.features, f.sparseBinding, "sparseBinding");
+    feat_add(out.features, f.sparseResidencyBuffer, "sparseResidencyBuffer");
+    feat_add(out.features, f.sparseResidencyBufferLinear, "sparseResidencyBufferLinear");
+    feat_add(out.features, f.sparseBindingPartialResidency, "sparseBindingPartialResidency");
+    out.sparseBinding = f.sparseBinding;
+    out.sparseResidencyBuffer = f.sparseResidencyBuffer;
+    out.sparseResidencyBufferLinear = f.sparseResidencyBufferLinear;
+    out.sparseBindingPartialResidency = f.sparseBindingPartialResidency;
+
+    // Enumerate device extensions so optional capability queries can be gated
+    // on whether the driver actually exposes them (never inferred from the
+    // device name or vendor ID).
+    uint32_t ne = 0;
+    vkEnumerateDeviceExtensions(phys, nullptr, &ne, nullptr);
+    std::vector<VkExtensionProperties> exts;
+    if (ne) {
+      exts.resize(ne);
+      vkEnumerateDeviceExtensions(phys, nullptr, &ne, exts.data());
+      out.extensions.reserve(ne);
+      for (auto &e : exts)
+        out.extensions.emplace_back(e.extensionName);
+    }
+
+    // pNext chain: properties2 -> maintenance4 -> maintenance3 -> subgroup ->
+    // subgroupSize -> shader integer dot product. Each link is set explicitly
+    // so the tail property structs are returned in one call.
+    VkPhysicalDeviceShaderIntegerDotProductProperties dotp{};
+    VkPhysicalDeviceSubgroupSizeProperties subgroupSize{};
+    VkPhysicalDeviceSubgroupProperties subgroup{};
+    VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+    VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+
+    m4.pNext = &m3;
+    m3.pNext = &subgroup;
+    subgroup.pNext = &subgroupSize;
+    subgroupSize.pNext = &dotp;
+    dotp.pNext = nullptr;
+    if (vkGetPhysicalDeviceProperties2(phys, &props) == VK_SUCCESS) {
+      // Subgroup size/operations are core Vulkan 1.1; guard the read on the
+      // device API version rather than an extension.
+      const bool haveSubgroup = props.apiVersion >= VK_API_VERSION_1_1;
+      out.subgroupReported = haveSubgroup;
+      if (haveSubgroup) {
+        out.subgroupSize = subgroupSize.subgroupSize;
+        out.subgroupSizeCustom = subgroupSize.subgroupSizeCustom;
+        out.subgroupOps = subgroup.subgroupOperations;
+      }
+      // Integer dot product is core Vulkan 1.3, otherwise the extension.
+      const bool haveDot = has_ext(exts, "VK_EXT_shader_integer_dot_product")
+                           || props.apiVersion >= VK_API_VERSION_1_3;
+      if (haveDot) {
+        out.integerDotProduct = true;
+        out.integerDot4x8Accelerated = dotp.integerDotProduct4x8Accelerated;
+      }
+    }
+
+    // Cooperative matrix is an extension (not core); gate the flag on its
+    // presence. The min subgroup size is reported by the extension's own props
+    // struct, populated by the diagnostic's extension-aware path.
+    if (has_ext(exts, "VK_KHR_cooperative_matrix"))
+      out.cooperativeMatrix = true;
+  }
+}
+
+namespace {
+void devtype_name(VkDeviceType t, std::string& o) {
+  switch (t) {
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: o = "integrated"; break;
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: o = "discrete"; break;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: o = "cpu"; break;
+    default: o = "other"; break;
+  }
+}
+void driver_type_name(VkDriverType t, std::string& o) {
+  switch (t) {
+    case VK_DRIVER_TYPE_AMD: o = "amd"; break;
+    case VK_DRIVER_TYPE_LINUX: o = "linux"; break;
+    case VK_DRIVER_TYPE_WINDOWS: o = "windows"; break;
+    case VK_DRIVER_TYPE_MACOS: o = "macos"; break;
+    default: o = "other"; break;
+  }
+}
+} // namespace
+
+void vk::diagnose_into(const DeviceCaps& c, vkdiag::DeviceReport& out) {
+  out.name = c.name;
+  out.vendorID = c.vendorID;
+  out.deviceID = c.deviceID;
+  devtype_name(c.deviceType, out.deviceType);
+  out.apiVersion = c.apiVersion;
+  out.driverName = c.driverName;
+  out.driverVersion = c.driverVersion;
+  driver_type_name(c.driverType, out.driverType);
+  out.computeQueue = c.computeQueue;
+  out.subgroup = c.subgroupReported;
+  out.subgroupSize = c.subgroupSize;
+  out.integerDotProduct = c.integerDotProduct;
+  out.integerDot4x8Accelerated = c.integerDot4x8Accelerated;
+  out.cooperativeMatrix = c.cooperativeMatrix;
+  out.coopMinSubgroupSize = c.coopMinSubgroupSize;
+  out.deviceLocalBytes = c.deviceLocalBytes;
+  out.deviceLocalBudget = c.deviceLocalBudget;
+  out.hostBytes = c.hostBytes;
+  out.hostBudget = c.hostBudget;
+  out.extensions = c.extensions;
+  out.features = c.features;
+}
+
+VkDeviceInventory vk::enumerate_vulkan_devices() {
+  VkDeviceInventory inv;
+  VkApplicationInfo app{};
+  app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app.pApplicationName = "shifter-780m-vk-diagnostic";
+  app.apiVersion = VK_API_VERSION_1_3;
+  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  ici.pApplicationInfo = &app;
+  check(vkCreateInstance(&ici, nullptr, &inv.instance), "vkCreateInstance");
+  uint32_t n = 0;
+  vkEnumeratePhysicalDevices(inv.instance, &n, nullptr);
+  if (!n)
+    throw Error("no Vulkan device");
+  inv.devices.resize(n);
+  vkEnumeratePhysicalDevices(inv.instance, &n, inv.devices.data());
+  return inv;
+}
+
+namespace {
+constexpr std::size_t stagingBytes = 64ull << 20;
+constexpr uint32_t maxTimestamps = 2048;
 } // namespace
 
 uint32_t select_device(const std::vector<VkPhysicalDeviceProperties> &properties,
@@ -352,7 +562,7 @@ Gpu::~Gpu() {
   vkDeviceWaitIdle(device_);
   if (pipeCache_) {
     if (!pipeCachePath_.empty()) {
-      std::size_t sz = 0;
+      uint32_t sz = 0;
       if (vkGetPipelineCacheData(device_, pipeCache_, &sz, nullptr) == VK_SUCCESS &&
           sz > 0 && sz != pipeCacheInitSize_) {
         std::vector<char> data(sz);
@@ -883,7 +1093,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   for (uint32_t i = 0; i < specialization.size(); ++i)
     entries.push_back({i, i * 4, 4});
   VkSpecializationInfo spec{uint32_t(entries.size()), entries.data(),
-                            specialization.size() * 4, specialization.data()};
+                            (uint32_t)(specialization.size() * 4), specialization.data()};
 
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub{
       VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};

@@ -153,6 +153,16 @@ add_executable(fa_slice_test tests/qwen36_fa_slice.cpp)
 add_executable(fa_slice_gpu tests/qwen36_fa_slice.cpp src/vk.cpp)
 target_compile_options(fa_slice_gpu PRIVATE -DTEST_FA_GPU)
 target_link_libraries(fa_slice_gpu PRIVATE Vulkan::Vulkan)
+# vk_diagnostic: standalone Windows-port Vulkan device diagnostic (M6).
+# test-independent; compiles vk.cpp + vk_diagnostic.cpp, links -lvulkan.
+add_executable(vk_diagnostic src/vk_diagnostic.cpp src/vk.cpp)
+target_link_libraries(vk_diagnostic PRIVATE Vulkan::Vulkan)
+# vk_diag_report_test: pure C++ report + classification (no vulkan.h).
+# Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
+# (vk_diagnostic) is deferred to kruserver where the SDK exists.
+add_executable(vk_diag_report_test tests/vk_diag_report_test.cpp src/vk_diag_report.cpp)
+target_compile_options(vk_diagnostic PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
+target_compile_options(vk_diag_report_test PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
 
 # ---------------------------------------------------------------------------
 # HSA / HIP / ROCm / CUDA: explicitly OUT OF SCOPE for the Windows port.
