@@ -1,0 +1,160 @@
+# Portable CMake build for the shifter-780m native Windows port.
+#
+#   - Pure-Vulkan C++20 engine (default path); ROCm/HIP/HSA/CUDA intentionally
+#     OUT OF SCOPE (see WITH_VULKAN_ONLY / HSA section, disabled by default).
+#   - Out-of-source builds supported (`cmake -B build`).
+#   - Preserves the Linux `Makefile` workflow; this file is the Windows entry.
+#
+# Usage (Windows target):
+#   cmake -B build -DCMAKE_BUILD_TYPE=Release          # or Debug
+#   cmake --build build --config Release
+#   <build>/engine.exe --model <model.gguf> --ids ...
+#
+# Build artifacts:
+#   <build>/engine(.exe)         native engine executable
+#   <build>/spv/<name>.spv       compiled SPIR-V (colocated next to the exe)
+
+cmake_minimum_required(VERSION 3.16)
+
+project(shifter-780m LANGUAGES CXX)
+
+# ---------------------------------------------------------------------------
+# C++20 standard. Out-of-source friendly; default build type is Release.
+# ---------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# ---------------------------------------------------------------------------
+# Required dependency: Vulkan SDK (headers + loader). Missing SDK -> clear
+# configure-time error. This is the single hard dependency of the default path.
+# ---------------------------------------------------------------------------
+find_package(Vulkan REQUIRED)
+
+# ---------------------------------------------------------------------------
+# Shader compiler (shaderc `glslc`). Missing -> clear configure-time error.
+# Override with -DGLSLC=/path/to/glslc to point at a specific toolchain.
+# ---------------------------------------------------------------------------
+find_program(GLSLC_EXECUTABLE NAMES glslc)
+if(NOT GLSLC_EXECUTABLE)
+  message(FATAL_ERROR
+    "glslc (shaderc) is required to compile src/shaders/*.comp -> *.spv.\n"
+    "Install the shaderc glslc compiler and put it on PATH, or pass "
+    "-DGLSLC=/path/to/glslc.")
+endif()
+
+# ---------------------------------------------------------------------------
+# Engine source list (default pure-Vulkan engine). Matches the Makefile OBJS.
+#   * checkpoint.cpp / dspark.cpp / exl3_loader.cpp / vision.cpp rely on POSIX
+#     mmap (<sys/mman.h>) for zero-copy model reads -> a Windows port must
+#     replace these with CreateFileMapping + MapViewOfFile (deferred to Phase 1B).
+# ---------------------------------------------------------------------------
+set(ENGINE_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/vk.cpp
+  ${CMAKE_SOURCE_DIR}/src/checkpoint.cpp
+  ${CMAKE_SOURCE_DIR}/src/exl3_loader.cpp
+  ${CMAKE_SOURCE_DIR}/src/model.cpp
+  ${CMAKE_SOURCE_DIR}/src/prefill.cpp
+  ${CMAKE_SOURCE_DIR}/src/inkling.cpp
+  ${CMAKE_SOURCE_DIR}/src/qwen4.cpp
+  ${CMAKE_SOURCE_DIR}/src/vision.cpp
+  ${CMAKE_SOURCE_DIR}/src/dspark.cpp
+  ${CMAKE_SOURCE_DIR}/src/spec.cpp
+  ${CMAKE_SOURCE_DIR}/src/sampler.cpp
+  ${CMAKE_SOURCE_DIR}/src/tool_grammar.cpp
+  ${CMAKE_SOURCE_DIR}/src/serve.cpp
+  ${CMAKE_SOURCE_DIR}/src/main.cpp)
+
+# third_party include (nlohmann/json header).
+include_directories(${CMAKE_SOURCE_DIR}/third_party)
+
+# ---------------------------------------------------------------------------
+# Shader compilation: src/shaders/*.comp -> <build>/spv/<name>.spv via glslc.
+# Mirrors src/shaders/build.sh (glslc --target-env=vulkan1.3).
+# ---------------------------------------------------------------------------
+file(GLOB SHADER_COMPS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/shaders/*.comp")
+file(GLOB SHADER_GSL  CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/shaders/*.glsl")
+
+if(NOT SHADER_COMPS)
+  message(FATAL_ERROR "no .comp shaders found in src/shaders/")
+endif()
+
+set(SPV_DIR ${CMAKE_BINARY_DIR}/spv)
+file(MAKE_DIRECTORY ${SPV_DIR})
+
+set(SPV_OUTPUTS "")
+foreach(comp ${SHADER_COMPS})
+  get_filename_component(base "${comp}" NAME_WE)
+  set(out ${SPV_DIR}/${base}.spv)
+  list(APPEND SPV_OUTPUTS "${out}")
+  add_custom_command(
+    OUTPUT "${out}"
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -O
+            -I${CMAKE_SOURCE_DIR}/src/shaders "${comp}" -o "${out}"
+    DEPENDS "${comp}" ${SHADER_GSL}
+    COMMENT "glslc ${base}.comp -> ${base}.spv"
+    VERBATIM)
+endforeach()
+
+# All SPIR-V artifacts build as one target (colocated in <build>/spv/).
+add_custom_target(spv ALL DEPENDS ${SPV_OUTPUTS})
+
+# ---------------------------------------------------------------------------
+# Native engine executable.
+#   Unix:  <build>/engine     Windows: <build>/engine.exe
+# Colocated with <build>/spv/*.spv (runtime shader load path = next to exe).
+# ---------------------------------------------------------------------------
+add_executable(engine ${ENGINE_SOURCES})
+
+target_link_libraries(engine PRIVATE Vulkan::Vulkan)
+
+# Compiler flags + Release/Debug configuration.
+#   MSVC  : /std:c++20 /W3; lacks -Wshadow (no direct port of Linux flags).
+#   clang-cl / GCC : the existing Linux flags pass through unchanged.
+if(MSVC)
+  target_compile_options(engine PRIVATE /std:c++20 /W3)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  target_compile_options(engine PRIVATE -std=c++20 -Wall -Wextra -Wshadow
+    -Wno-missing-field-initializers)
+else()
+  target_compile_options(engine PRIVATE -std=c++20 -Wall -Wextra -Wshadow
+    -Wno-missing-field-initializers)
+endif()
+
+set(CMAKE_CXX_FLAGS_RELEASE "/O2 /D_NDEBUG")
+set(CMAKE_CXX_FLAGS_DEBUG "/Od /DDEBUG /Zc:strict-links /W3")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR NOT MSVC)
+  set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
+  set(CMAKE_CXX_FLAGS_DEBUG "-g")
+endif()
+
+# ---------------------------------------------------------------------------
+# C++ test targets (mirrors the Makefile test-*). Each test lists the engine
+# .cpp it shares (tool_grammar.o / sampler.o / vk.o), exactly as the Makefile
+# links test.cpp + those objects.
+# ---------------------------------------------------------------------------
+# tool_grammar_test: test + tool_grammar.cpp + sampler.cpp
+add_executable(grammar_test tests/tool_grammar_test.cpp src/tool_grammar.cpp src/sampler.cpp)
+# sampler_test: test + sampler.cpp
+add_executable(sampler_test tests/sampler_test.cpp src/sampler.cpp)
+# vk_device_test: test + vk.cpp, links -lvulkan
+add_executable(vk_device_test tests/vk_device_test.cpp src/vk.cpp)
+target_link_libraries(vk_device_test PRIVATE Vulkan::Vulkan)
+# gdn_split_test / kv_layout_test / fa_slice_test: self-contained
+add_executable(gdn_split_test tests/gdn_split_test.cpp)
+add_executable(kv_layout_test tests/kv_layout_test.cpp)
+add_executable(fa_slice_test tests/qwen36_fa_slice.cpp)
+# fa_slice_gpu: test + vk.cpp, -DTEST_FA_GPU, -lvulkan
+add_executable(fa_slice_gpu tests/qwen36_fa_slice.cpp src/vk.cpp)
+target_compile_options(fa_slice_gpu PRIVATE -DTEST_FA_GPU)
+target_link_libraries(fa_slice_gpu PRIVATE Vulkan::Vulkan)
+
+# ---------------------------------------------------------------------------
+# HSA / HIP / ROCm / CUDA: explicitly OUT OF SCOPE for the Windows port.
+# The default path links only -lvulkan. Do NOT enable WITH_HSA.
+# ---------------------------------------------------------------------------
+# if(WITH_VULKAN_ONLY ... default off; kept for parity with Makefile WITH_HSA)
