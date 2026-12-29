@@ -84,10 +84,12 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 | 7 | OpenAI-compatible API and OpenCode integration |
 | 8 | Performance benchmarks against LM Studio |
 
-## Phase 1A — Build foundation (implemented; commit/push pending)
+## Phase 1A — Build foundation (COMPLETE)
 
-- **Implemented:** portable `CMakeLists.txt` (C++20, out-of-source, `find_package(Vulkan REQUIRED)`
-  + `glslc`), `scripts/windows/prefight.ps1` (read-only preflight diagnostic) and
+- **Implemented + committed at `a7e9f38`** and **pushed** to `origin/windows-port`;
+  local HEAD == remote `windows-port` == `a7e9f38`; working tree clean.
+- Portable `CMakeLists.txt` (C++20, out-of-source, `find_package(Vulkan REQUIRED)` +
+  `glslc`), `scripts/windows/prefight.ps1` (read-only preflight diagnostic) and
   `scripts/windows/build.ps1` (cmake configure + build entry point), plus docs. All source
   inventory verified (14 engine + 6 test `.cpp`; 122 `.comp` + 4 `.glsl` shaders); shader
   command/paths match `src/shaders/build.sh`.
@@ -96,13 +98,13 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   PowerShell execution validation deferred to `kruserver` (no pwsh/dotnet/ninja on the Mac).
 - **Portability blockers** (POSIX `mmap` in `checkpoint.cpp`, `dspark.cpp`, `exl3_loader.cpp`,
   `vision.cpp`) documented, deferred to Phase 1B.
-- **Next action:** commit the build foundation + scripts, then push branch `windows-port` to
-  `origin` and verify local == remote.
 
 ## Current milestone and next action
 
-- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation implemented** (CMake,
-  preflight + build scripts, docs). The commit/push of Phase 1A is the current action.
-- **Next action:** commit Phase 1A artifacts and push branch `windows-port` to the fork;
-  verify local HEAD == remote `origin/windows-port`. **Phase 2+ and unrelated refactors are
-  not started.**
+- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation COMPLETE** — committed at
+  `a7e9f38` and pushed to `windows-port` on the fork; local HEAD == remote `windows-port` ==
+  `a7e9f38`; working tree clean.
+- **Next action:** Phase 1B — replace the POSIX `mmap` model reads in
+  `checkpoint.cpp`/`dspark.cpp`/`exl3_loader.cpp`/`vision.cpp` with `CreateFileMapping` +
+  `MapViewOfFile` so the engine compiles and runs natively on Windows. **Phase 2+ and
+  unrelated refactors are not started.**
