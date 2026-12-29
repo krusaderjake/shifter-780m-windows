@@ -3,11 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstring>
-#include <fcntl.h>
 #include <regex>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace sq {
 
@@ -108,30 +104,17 @@ Checkpoint::Checkpoint(const std::filesystem::path &path) {
     load_llama_gguf(path);
     return;
   }
-  fd_ = ::open(path.c_str(), O_RDONLY);
-  if (fd_ < 0)
-    throw Error("cannot open " + path.string());
-  struct stat st;
-  fstat(fd_, &st);
-  size_ = std::size_t(st.st_size);
-  void *m = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
-  if (m == MAP_FAILED)
-    throw Error("mmap failed for " + path.string());
-  base_ = static_cast<const uint8_t *>(m);
+  eng::MappedFile mf(path);
+  shards_.push_back(std::move(mf));
+  base_ = shards_[0].base();
+  size_ = shards_[0].size();
+  fd_ = shards_[0].fd();
   parse_header();
 }
 
 Checkpoint::~Checkpoint() {
-  if (base_)
-    munmap(const_cast<uint8_t *>(base_), size_);
-  if (fd_ >= 0)
-    ::close(fd_);
-  for (auto &s : shards_) {
-    if (s.base)
-      munmap(const_cast<uint8_t *>(s.base), s.size);
-    if (s.fd >= 0)
-      ::close(s.fd);
-  }
+  // mmap'd files are released when shards_ destructs (eng::MappedFile RAII).
+  // base_/_fd_/_size_ are views of shards_[0]; they need no manual cleanup.
 }
 
 void Checkpoint::parse_header() {
@@ -360,9 +343,9 @@ Bytes Checkpoint::tensor(const std::string &name) const {
 bool Checkpoint::shard_locate(const void *ptr, int &fd, std::size_t &fileOff) const {
   const auto *b = static_cast<const uint8_t *>(ptr);
   for (const auto &sh : shards_) {
-    if (b >= sh.base && b < sh.base + sh.size) {
-      fd = sh.fd;
-      fileOff = std::size_t(b - sh.base);
+    if (b >= sh.base() && b < sh.base() + sh.size()) {
+      fd = sh.fd();
+      fileOff = std::size_t(b - sh.base());
       return true;
     }
   }

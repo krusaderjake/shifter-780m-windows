@@ -7,6 +7,7 @@
 //   dense prefill/decode runs at full 9.5 TOPS / 79 GB/s with zero overhead.
 #include "checkpoint.hpp"
 #include "ggml_ref.hpp"
+#include "mapped_file.hpp" // eng::MappedFile (cross-platform mmap helper)
 
 #include <nlohmann/json.hpp>
 
@@ -454,15 +455,19 @@ void Checkpoint::release_exl3_page_cache() const {
   if (ggufEmbed_) keep.emplace_back(ggufEmbed_, size_t(config_.vocab) * ggml_ref::row_bytes(ggufEmbedType_, config_.hidden));
   const size_t page = size_t(sysconf(_SC_PAGESIZE));
   for (const auto &sh : shards_) {
-    if (sh.fd < 0 || !sh.base || sh.size == 0) continue;
+    if (sh.fd() < 0 || sh.base() == nullptr || sh.size() == 0) continue;
     size_t from = 0;
     auto drop_to = [&](size_t to) {
-      if (to > from) posix_fadvise(sh.fd, off_t(from), off_t(to - from), POSIX_FADV_DONTNEED);
+      if (to > from) {
+#if defined(__linux__)
+        posix_fadvise(sh.fd(), off_t(from), off_t(to - from), POSIX_FADV_DONTNEED);
+#endif
+      }
     };
     std::vector<std::pair<size_t, size_t>> ranges; // [begin, end) inside this shard, page aligned
     for (const auto &[p, n] : keep)
-      if (p >= sh.base && p < sh.base + sh.size) {
-        size_t b = size_t(p - sh.base) / page * page, e = std::min(sh.size, size_t(p - sh.base) + n);
+      if (p >= sh.base() && p < sh.base() + sh.size()) {
+        size_t b = size_t(p - sh.base()) / page * page, e = std::min(sh.size(), size_t(p - sh.base()) + n);
         ranges.emplace_back(b, e);
       }
     std::sort(ranges.begin(), ranges.end());
@@ -470,7 +475,7 @@ void Checkpoint::release_exl3_page_cache() const {
       drop_to(b);
       from = std::max(from, (e + page - 1) / page * page);
     }
-    drop_to(sh.size);
+    drop_to(sh.size());
   }
 }
 
@@ -743,18 +748,10 @@ void Checkpoint::load_exl3_dir(const std::filesystem::path &dir) {
   size_ = 0;
   for (const auto &fn : shardFiles) {
     auto p = dir / fn;
-    int fd = ::open(p.c_str(), O_RDONLY);
-    if (fd < 0) throw Error("EXL3 cannot open shard " + p.string());
-    struct stat sb {};
-    fstat(fd, &sb);
-    std::size_t sz = std::size_t(sb.st_size);
-    void *m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) {
-      ::close(fd);
-      throw Error("EXL3 mmap failed for " + p.string());
-    }
-    const uint8_t *base = static_cast<const uint8_t *>(m);
-    shards_.push_back({fd, base, sz});
+    eng::MappedFile mf(p);
+    const uint8_t *base = mf.base();
+    std::size_t sz = mf.size();
+    shards_.push_back(std::move(mf));
     size_ += sz;
 
     uint64_t hdrLen = 0;
@@ -1175,18 +1172,10 @@ void Checkpoint::load_mtp_file(const std::filesystem::path &path) {
     throw Error("load_mtp_file requires an EXL3 directory model");
   auto tStart = std::chrono::steady_clock::now();
 
-  int fd = ::open(path.c_str(), O_RDONLY);
-  if (fd < 0) throw Error("cannot open MTP file " + path.string());
-  struct stat sb {};
-  fstat(fd, &sb);
-  std::size_t sz = std::size_t(sb.st_size);
-  void *m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
-  if (m == MAP_FAILED) {
-    ::close(fd);
-    throw Error("mmap failed for " + path.string());
-  }
-  const uint8_t *base = static_cast<const uint8_t *>(m);
-  shards_.push_back({fd, base, sz});
+  eng::MappedFile mf(path);
+  const uint8_t *base = mf.base();
+  std::size_t sz = mf.size();
+  shards_.push_back(std::move(mf));
   size_ += sz;
 
   uint64_t hdrLen = 0;
@@ -1463,11 +1452,9 @@ bool is_llama_gguf(const std::filesystem::path &path) {
   if (fd < 0) return false;
   struct stat sb {};
   if (fstat(fd, &sb) != 0 || sb.st_size < 24) { ::close(fd); return false; }
-  const std::size_t sz = std::size_t(sb.st_size);
-  void *mp = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
-  ::close(fd);
-  if (mp == MAP_FAILED) return false;
-  const uint8_t *b = static_cast<const uint8_t *>(mp);
+  eng::MappedFile mf(path);
+  const uint8_t *b = mf.base();
+  const std::size_t sz = mf.size();
   bool arch = false, shifter = false, ok = std::memcmp(b, "GGUF", 4) == 0;
   std::size_t off = 24;
   auto have = [&](std::size_t n) { return off + n <= sz; };
@@ -1502,7 +1489,6 @@ bool is_llama_gguf(const std::filesystem::path &path) {
       ok = skip(u32());
     }
   }
-  munmap(mp, sz);
   return ok && arch && !shifter;
 }
 
@@ -1533,21 +1519,10 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
   }
   std::map<std::string, GgufTensor> tensors;
   for (const auto &path : files) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) throw Error("cannot open GGUF " + path.string());
-    struct stat sb {};
-    if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
-      ::close(fd);
-      throw Error("cannot stat GGUF " + path.string());
-    }
-    const std::size_t sz = std::size_t(sb.st_size);
-    void *mp = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
-    if (mp == MAP_FAILED) {
-      ::close(fd);
-      throw Error("mmap failed for " + path.string());
-    }
-    const uint8_t *base = static_cast<const uint8_t *>(mp);
-    shards_.push_back({fd, base, sz});
+    eng::MappedFile mf(path);
+    const uint8_t *base = mf.base();
+    std::size_t sz = mf.size();
+    shards_.push_back(std::move(mf));
     size_ += sz;
     std::size_t off = 0;
     auto need = [&](std::size_t n) {

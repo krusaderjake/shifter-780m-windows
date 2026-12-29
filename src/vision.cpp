@@ -1,4 +1,5 @@
 #include "vision.hpp"
+#include "mapped_file.hpp" // eng::MappedFile (cross-platform mmap helper)
 
 #include <algorithm>
 #include <chrono>
@@ -6,11 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <stdexcept>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
 
 namespace eng {
@@ -82,35 +79,6 @@ struct GgufTensor {
   }
 };
 
-struct MappedFile {
-  int fd = -1;
-  size_t size = 0;
-  const uint8_t *base = nullptr;
-
-  explicit MappedFile(const std::filesystem::path &p) {
-    fd = ::open(p.c_str(), O_RDONLY);
-    if (fd < 0) throw std::runtime_error("cannot open mmproj: " + p.string());
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-      ::close(fd);
-      throw std::runtime_error("fstat failed: " + p.string());
-    }
-    size = size_t(st.st_size);
-    void *m = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (m == MAP_FAILED) {
-      ::close(fd);
-      throw std::runtime_error("mmap failed: " + p.string());
-    }
-    base = static_cast<const uint8_t *>(m);
-  }
-  ~MappedFile() {
-    if (base) ::munmap(const_cast<uint8_t *>(base), size);
-    if (fd >= 0) ::close(fd);
-  }
-  MappedFile(const MappedFile &) = delete;
-  MappedFile &operator=(const MappedFile &) = delete;
-};
-
 struct VitGemmPush {
   uint64_t w, x, y, bias, residual;
   uint32_t K, rows, T, geluD;
@@ -176,9 +144,9 @@ VisionModel::~VisionModel() {
 }
 
 void VisionModel::load_mmproj(const std::filesystem::path &path) {
-  MappedFile mf(path);
-  const uint8_t *p = mf.base;
-  const uint8_t *end = mf.base + mf.size;
+  eng::MappedFile mf(path);
+  const uint8_t *p = mf.base();
+  const uint8_t *end = mf.base() + mf.size();
 
   auto rd_u32 = [&]() {
     if (p + 4 > end) throw std::runtime_error("truncated mmproj GGUF");
@@ -283,12 +251,12 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
     t.offset = rd_u64();
     tmap[t.name] = std::move(t);
   }
-  uint64_t dataStart = ((uint64_t(p - mf.base) + alignment - 1u) / alignment) * alignment;
+  uint64_t dataStart = ((uint64_t(p - mf.base()) + alignment - 1u) / alignment) * alignment;
 
   auto to_f32 = [&](const GgufTensor &t, std::vector<float> &out) {
     const uint64_t n = t.numel();
     out.resize(n);
-    const uint8_t *src = mf.base + dataStart + t.offset;
+    const uint8_t *src = mf.base() + dataStart + t.offset;
     if (t.type == 0u) {
       std::memcpy(out.data(), src, n * 4u);
     } else if (t.type == 1u) {
@@ -306,7 +274,7 @@ void VisionModel::load_mmproj(const std::filesystem::path &path) {
   auto to_f16 = [&](const GgufTensor &t, uint32_t rows, uint32_t cols, uint32_t padRows,
                     uint32_t padCols, std::vector<uint16_t> &out) {
     out.assign(size_t(padRows) * padCols, 0u);
-    const uint8_t *src = mf.base + dataStart + t.offset;
+    const uint8_t *src = mf.base() + dataStart + t.offset;
     for (uint32_t r = 0; r < rows; ++r) {
       uint16_t *dstRow = out.data() + size_t(r) * padCols;
       if (t.type == 1u) {

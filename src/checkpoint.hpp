@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "mapped_file.hpp" // eng::MappedFile (cross-platform mmap helper)
+
 namespace sq {
 
 struct Error : std::runtime_error {
@@ -138,13 +140,8 @@ private:
   void load_exl3_dir(const std::filesystem::path &dir);
   void load_mtp_into(const void *stStore); // sq::StStore (defined in exl3_loader.cpp)
 
-  struct MappedFile {
-    int fd = -1;
-    const uint8_t *base = nullptr;
-    std::size_t size = 0;
-  };
   bool isExl3_ = false;
-  std::vector<MappedFile> shards_;
+  std::vector<eng::MappedFile> shards_;
   std::map<std::string, Bytes> direct_;
   std::map<std::string, std::vector<Bytes>> scatter_;
   std::vector<std::vector<uint8_t>> owned_;
