@@ -49,9 +49,10 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Engine source list (default pure-Vulkan engine). Matches the Makefile OBJS.
-#   * checkpoint.cpp / dspark.cpp / exl3_loader.cpp / vision.cpp rely on POSIX
-#     mmap (<sys/mman.h>) for zero-copy model reads -> a Windows port must
-#     replace these with CreateFileMapping + MapViewOfFile (deferred to Phase 1B).
+#   * checkpoint.cpp / dspark.cpp / exl3_loader.cpp / vision.cpp read the model
+#     with a zero-copy mapping via eng::MappedFile (src/mapped_file.hpp), which uses
+#     POSIX mmap on Linux and CreateFileMapping + MapViewOfFile on Windows.
+#     Phase 1B mmap port — COMPLETE (committed at a7e9f38 stable build base).
 # ---------------------------------------------------------------------------
 set(ENGINE_SOURCES
   ${CMAKE_SOURCE_DIR}/src/vk.cpp

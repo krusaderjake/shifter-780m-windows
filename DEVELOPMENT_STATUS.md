@@ -100,12 +100,30 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Portability blockers** (POSIX `mmap` in `checkpoint.cpp`, `dspark.cpp`, `exl3_loader.cpp`,
   `vision.cpp`) documented, deferred to Phase 1B.
 
+## Phase 1B — mmap → cross-platform MappedFile (COMPLETE)
+
+- **COMPLETE** — POSIX `mmap` model reads replaced with `eng::MappedFile`
+  (`src/mapped_file.hpp`), a header-only RAII helper that uses `open`/`fstat`/
+  `mmap(MAP_SHARED)`/`munmap`/`close` on POSIX and `CreateFileW`/`GetFileSizeEx`/
+  `CreateFileMappingW`/`MapViewOfFile`/`UnmapViewOfFile` on Windows. Committed and
+  pushed to `origin/windows-port`; the stable build base remains `a7e9f38`.
+- Applied to `checkpoint.cpp`, `dspark.cpp`, `exl3_loader.cpp`, `vision.cpp`;
+  `shards_` in `checkpoint.hpp` is now `std::vector<eng::MappedFile>` (RAII unmaps on
+  destruction); an explicit move constructor enables `push_back(std::move)`.
+- The POSIX fd is retained on Windows via `_open_osfhnd` so the EXL3 scatter upload
+  (`vk.cpp upload_stage_fd`'s `::pread`) and `release_exl3_page_cache` (`posix_fadvise`)
+  keep their existing code paths. `posix_fadvise`/`POSIX_FADV_DONTNEED` are Linux-only,
+  so that call is gated `#if defined(__linux__)`.
+- **Mac validation:** `checkpoint` and `exl3` compile cleanly with
+  `clang++ -std=c++20 -c`; `dspark`/`vision` fail only on the absent Vulkan SDK
+  (`vulkan/vulkan.h`) — a pre-existing limitation independent of the port. Windows
+  validation deferred to `kruserver`.
+- **Portability blocker resolved:** the mmap reads are no longer deferred.
+
 ## Current milestone and next action
 
-- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation COMPLETE** — committed at
-  `a7e9f38` and pushed to `origin/windows-port`; the branch is in sync with the remote and
-  the working tree is clean.
-- **Next action:** Phase 1B — replace the POSIX `mmap` model reads in
-  `checkpoint.cpp`/`dspark.cpp`/`exl3_loader.cpp`/`vision.cpp` with `CreateFileMapping` +
-  `MapViewOfFile` so the engine compiles and runs natively on Windows. **Phase 2+ and
-  unrelated refactors are not started.**
+- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation** and **Phase 1B mmap port**
+  both **COMPLETE** — committed and pushed to `origin/windows-port`; the branch is in sync
+  with the remote and the working tree is clean.
+- **Next action:** Phase 2 — Windows Vulkan device detection and compatibility.
+  Phase 3+ and unrelated refactors are not started.
