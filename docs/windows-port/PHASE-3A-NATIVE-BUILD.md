@@ -61,8 +61,16 @@ changes. No fabricated validation.
 - **Reproducible command:** `cmake --build build --config Release --target gpu_compute_smoke_test` then `build\gpu_compute_smoke_test.exe` from `build\`.
 - Scope: genuine GPU compute execution + numeric-correctness smoke test (not model inference). M8 (`build.ps1` wiring) and M9 (final docs/commit/push) remain.
 
-## M8 — Reproducible build workflow
-- `scripts\windows\build.ps1` init genuine VS env, discover deps, compile engine + shaders, predictable output, accurate exit codes.
+## M8 — Reproducible build workflow **COMPLETE** (Phase 3A.4)
+- `scripts\windows\build.ps1` is the single native entry point. It inits the genuine VS dev shell (via `Get-VsDevShell` discovery: verified BuildTools path → vswhere → registry scan), discovers the genuine LunarG Vulkan SDK, then runs CMake configure + build.
+- **Default build targets the native engine + shaders only** (`engine` + `spv`), NOT the auxiliary C++ test suite. Additive options: `-SmokeTest` (also build+run `gpu_compute_smoke_test` against the genuine AMD Radeon 780M) and `-ValidateShaders` (validate every generated `*.spv` with genuine `spirv-val --target-env vulkan1.3`). Other params: `Config` (Release/Debug), `OutDir`, `JsonOutput`, `KeepOldResult`, `VulkanSdk`.
+- **Verified on kruserver** (fresh, then incremental):
+  - Command: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -OutDir build\windows-verify -SmokeTest -ValidateShaders`
+  - Fresh build: **exit 0**, `engine.exe` built, **122** SPIR-V shaders, `--target-env vulkan1.3` → **122/122 PASS**, GPU smoke test **PASS** (exact numeric result, `AMD Radeon 780M`, vendor `0x1002`, MATCH across 256/512 elements).
+  - Second (incremental) run: targets up-to-date (ninja), same PASS; exit 0.
+  - Fail-fast verified logic: missing required tool / no C++ compiler / VS shell absent → red message + `exit 1` (exit code driven by `$success`, not just `$LASTEXITCODE`).
+- Toolchain discovery notes: the SDK's `<SDK>\Bin` (genuine `glslc`/`spirv-val`) is prepended to the in-process PATH so both the prereq checks and CMake's `find_program` resolve them; `VULKAN_SDK` is set so CMake `FindVulkan` locates the SDK. The `if (...){}` style expressions and the invalid `ninja --verbosity` flag that appeared in earlier drafts were removed; each CMake target is built with its own explicit `cmake --build` call.
+- `scripts\windows\prefight.ps1` remains the read-only diagnostic for a missing toolchain.
 
 ## M9 — Documentation & Git sync
 - This doc + `DEVELOPMENT_STATUS.md`; review diff; commit only reviewed source/build/test/doc changes; normal push to `origin/windows-port`; verify local==remote. No force/amend. Do not commit binaries/weights/temp/SDK files.
@@ -72,6 +80,6 @@ changes. No fabricated validation.
 - `prefill.cpp` unconditional `<unistd.h>` include (unused) — likely Windows portability fix (remove/guard).
 
 ## Next action
-- **M3/M4 engine build + link COMPLETE** (see M3). **M5 shader compilation + M6 SPIR-V validation now COMPLETE** (Phase 3A.2) — see M5/M6 below: 122 `*.comp` compiled via `cmake --build build --target spv`, all 122 validated with `spirv-val --target-env vulkan1.3` (0 fail).
-- **Phase 3A.2 narrow scope:** only native shader compilation + validation was this session's objective. Auxiliary C++ test compilation and model inference (M7+) remain deferred. The `tests/qwen36_fa_slice.cpp` `_Float16` work is preserved uncommitted for the next assignment.
-- **Next assignment (not started here):** `scripts\windows\build.ps1` wiring (M8), then final docs + commit + push (M9).
+- **M3/M4 engine build + link COMPLETE** (see M3). **M5 shader compilation + M6 SPIR-V validation COMPLETE** (Phase 3A.2). **M8 reproducible build workflow now COMPLETE** (Phase 3A.4) — see M8 above: `scripts\windows\build.ps1` verified to produce native Release `engine.exe` + 122 SPIR-V shaders (engine + spv targets only), with `-SmokeTest` (GPU smoke PASS) and `-ValidateShaders` (122/122 `vulkan1.3`) on kruserver.
+- **Phase 3A.4 scope was build reproducibility only** — NOT model inference, NOT auxiliary test compilation/repair. The `tests/qwen36_fa_slice.cpp` `_Float16` work (62 insertions/1 deletion, uncommitted) is preserved uncommitted for the next assignment; probe artifacts (conpty/probe*.obj, vc140.pdb) left uncommitted.
+- **Remaining:** M9 — final docs + commit + push to `origin/windows-port`; commit ONLY `scripts\windows\build.ps1` + this doc; never the deferred `qwen36_fa_slice.cpp` nor untracked artifacts.

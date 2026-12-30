@@ -175,19 +175,33 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Reproducible:** `cmake --build build --config Release --target gpu_compute_smoke_test`; `VULKAN_SDK=C:\VulkanSDK\1.4.370.0`; VS amd64 dev shell.
 - Scope: genuine GPU compute execution + numeric-correctness smoke test (not model inference). M8 (`build.ps1` wiring) and M9 (final docs/commit/push) remain.
 
+## Phase 3A.4 — Reproducible native build workflow (M8) **COMPLETE**
+
+- **M8:** `scripts\windows\build.ps1` is the single native entry point, now **verified on `kruserver`**. It inits the genuine VS dev shell (`Get-VsDevShell` discovery: verified BuildTools path → vswhere → registry scan; fails fast if absent), discovers the genuine LunarG Vulkan SDK (prepends `<SDK>\Bin` to the in-process PATH and sets `VULKAN_SDK` for CMake `FindVulkan`), then CMake-configure + build.
+- **Default build targets the native engine + shaders only** (`engine` + `spv`), NOT the auxiliary C++ test suite. Additive options: `-SmokeTest` (also build+run `gpu_compute_smoke_test` on the genuine AMD Radeon 780M) and `-ValidateShaders` (validate every generated `*.spv` with genuine `spirv-val --target-env vulkan1.3`). Other params: `Config` (Release/Debug), `OutDir`, `JsonOutput`, `KeepOldResult`, `VulkanSdk`.
+- **Verified end-to-end:** `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -OutDir build\windows-verify -SmokeTest -ValidateShaders` → **exit 0**, `engine.exe` built, **122** SPIR-V shaders, `--target-env vulkan1.3` → **122/122 PASS**, GPU smoke test **PASS** (exact numeric result, `AMD Radeon 780M`, vendor `0x1002`, MATCH 256/512). A second (incremental) run found targets up-to-date and still PASSes; exit 0.
+- **Fail-fast verified:** exit code is driven by a `$success` gate (not just `$LASTEXITCODE`); a missing required tool, no C++ compiler, or absent VS shell → red message + `exit 1`. `scripts\windows\prefight.ps1` remains the read-only diagnostic for a missing toolchain.
+- **Scope was build reproducibility only** — NOT model inference, NOT auxiliary test compilation/repair. Deferred `tests/qwen36_fa_slice.cpp` `_Float16` work and untracked probe artifacts left uncommitted.
+
+
 ## Current milestone and next action
 
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
-  **Phase 2A compile validation**, and **Phase 3A native engine build (M3/M4)** all **COMPLETE** —
+  **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
+  build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
+  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)** all **COMPLETE** —
   committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
   `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
   (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,
   `#DNOMINMAX`) is committed. The working tree carries the Phase 2B genuine port fixes
   (`prefight.ps1`, `src/vk.cpp`, `src/vk.hpp`) plus the `PHASE-2B-CHECKPOINT.md` recorded in
-  `docs/windows-port/`.
+  `docs/windows-port/`. The full native build is verified via `scripts\windows\build.ps1` on
+  `kruserver` (exit 0: engine + 122 shaders, 122/122 `vulkan1.3` validation, GPU smoke PASS).
 - **Phase 2B is now COMPLETE.** The two previously documented blockers are disproven by evidence:
   the genuine UCRT is present (Windows SDK) and `vulkan-1.dll` resolves in `System32`. `vk.cpp`
   compiles clean, `vk_diagnostic` links + runs on the 780M (SUITABLE), `vk_device_test` passes,
   and `build.ps1` inits the genuine MSVC env. Committed and pushed to `origin/windows-port`
   (normal push). No force/amend.
-- **Remaining scope:** shaders (M5/M6), smoke tests (M7), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work — intentionally not started in this Phase 3A.1 session.
+- **Remaining scope:** final docs + commit + push to `origin/windows-port` (M9); plus the
+  deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work — intentionally not started in this
+  Phase 3A.4 session (build reproducibility only; model inference and auxiliary test work are out of scope).
