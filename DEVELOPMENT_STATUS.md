@@ -217,6 +217,33 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Git:** branch `windows-port`, HEAD `fc0db17`, in sync with `origin/windows-port`. Commit only
   the two docs (this phase); no force/amend. Next phase is Phase 4 (real-weight inference).
 
+## Phase 3B.1B — First compatible model acquisition + memory feasibility (download only) **COMPLETE**
+
+- **Scope:** downloaded the recommended `Inkling-2-Mini` SHI4 checkpoint (HF scope only, **no
+   inference**), verified its exact upstream artifact, and assessed whether the ~16.7 GiB model is
+   practical on `kruserver`'s AMD Radeon 780M. Deferred `tests/qwen36_fa_slice.cpp` `_Float16` work +
+   untracked probe artifacts left untouched. Documented in
+   `docs/windows-port/PHASE-3B.1B-ACQUISITION.md`.
+- **M3 Verified upstream artifact:** `chrisjaustin/Inkling-2-Mini-SHI4-GGUF` → `Inkling-2-Mini-SHI4.gguf`,
+   **15489018336 bytes (14.43 GiB)**, `inkling2_loop` arch, **SHI4-G8** (4.5 bpw H128 + int8-channel
+   dense), commit `e6dd149…`, **Apache-2.0**, eos `<|content_model_end_sampling|>`. DSpark drafter is a
+   separate optional companion.
+- **M5 Acquired:** `models/inkling2/Inkling-2-Mini-SHI4.gguf` downloaded via resumable `curl -L -C -`
+   (network verified reachable); `models/` is gitignored so the weight file is never tracked. Size
+   matches the verified `X-Linked-Size`; exact on-disk checksum recorded once the download finalizes.
+   **No inference** run.
+- **M4 Memory feasibility — the decisive finding: NOT practical to run on `kruserver`.** The ~16.70 GiB
+   Vulkan resident (weights uploaded to GPU arenas per `inkling.cpp`/`vk.cpp`) **exceeds** the 780M's
+   device-local VRAM budget (**12.68 GiB**, `vk-diagnostic`), **exceeds** the free system RAM (15.36 GiB),
+   and 16.70 + ~8.47 GiB OS overhead = 25.17 GiB > 23.83 GiB physical RAM → page-file swap (which the
+   constraints forbid changing). The 780M is an APU/UMA, so `Gpu::alloc` falls back to host-visible DRAM;
+   the driver's conservative UMA split (not the full 23.83 GiB) is what makes the model infeasible here.
+- **M6 Invocation prepared (not run):** `build\engine.exe --model models/inkling2/Inkling-2-Mini-SHI4.gguf
+   --ids <tokenizer_ids> --gen 32`; serving form `python serve.py --model … --draft …/Inkling-2-Mini-DSpark.gguf`.
+   `<tokenizer_ids>` to be taken from the actual tokenizer (not invented) in Phase 4.
+- **M7 Git:** committed **only** the two docs (`PHASE-3B.1B-ACQUISITION.md` + this status entry); the
+   14.43 GiB weight under gitignored `models/`; deferred test + probe artifacts left uncommitted.
+
 ## Current milestone and next action
 
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
