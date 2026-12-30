@@ -150,17 +150,28 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `cl.exe`; it fail-fast-correctly on `glslc`/`clang-cl` (genuine BuildTools-only machine).
 - **Full Phase 2B COMPLETE** — committed to `origin/windows-port` (normal push); working tree clean.
 
+## Phase 3A — Native engine build (M3/M4) **COMPLETE**
+
+- **M3/M4:** `cmake --build build --config Release --target engine` succeeds on `kruserver` under the genuine VS amd64 dev shell. All 14 `ENGINE_SOURCES` compile; `engine.exe` links against the genuine `vulkan::vulkan` loader (no HSA/HIP/CUDA).
+- **Executable:** `C:\Users\kruse\shifter-780m-windows\build\engine.exe`, 1,499,648 bytes, x64, Release, MSVC 14.44.35207, Ninja generator. Runs: with no `--model`/`--ids` it prints `usage: engine --model M.gguf --ids a,b,c [--gen N]` and returns 1 (supported startup probe without model weights).
+- **Linker environment resolved:** the genuine `LIB` = MSVC `lib\x64` + Windows SDK `ucrt\x64` + `um\x64`; `kernel32.lib` present at `um\x64`. The previous `LNK1181 cannot open input file 'kernel32.lib'` came from a hand-constructed LIB path beneath the Windows SDK Include dir.
+- Verified portability: `src/posix_shim.hpp` (genuine UCRT `_open_osfhandle`/`_get_osfhandle`/`_close`), `mapped_file.hpp` (`_open_osfhandle` retains the CreateFile handle, closed in the destructor), guarded `<unistd.h>` (prefill.cpp, ple.hpp), `SYSTEM_INFO` page-size on Windows (exl3_loader.cpp), `#DNOMINMAX` (CMakeLists.txt).
+- Committed to `origin/windows-port` (normal push); working tree clean.
+- **Remaining scope:** shaders (M5/M6), smoke tests (M7), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work.
+
 ## Current milestone and next action
 
-- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**, and
-  **Phase 2A compile validation** both **COMPLETE** — committed and pushed to
-  `origin/windows-port`; the branch is in sync with the remote. The working tree carries the
-  Phase 2B genuine port fixes (`prefight.ps1`, `src/vk.cpp`, `src/vk.hpp`) plus the
-  `PHASE-2B-CHECKPOINT.md` recorded in `docs/windows-port/`.
+- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
+  **Phase 2A compile validation**, and **Phase 3A native engine build (M3/M4)** all **COMPLETE** —
+  committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
+  `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
+  (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,
+  `#DNOMINMAX`) is committed. The working tree carries the Phase 2B genuine port fixes
+  (`prefight.ps1`, `src/vk.cpp`, `src/vk.hpp`) plus the `PHASE-2B-CHECKPOINT.md` recorded in
+  `docs/windows-port/`.
 - **Phase 2B is now COMPLETE.** The two previously documented blockers are disproven by evidence:
   the genuine UCRT is present (Windows SDK) and `vulkan-1.dll` resolves in `System32`. `vk.cpp`
   compiles clean, `vk_diagnostic` links + runs on the 780M (SUITABLE), `vk_device_test` passes,
   and `build.ps1` inits the genuine MSVC env. Committed and pushed to `origin/windows-port`
   (normal push). No force/amend.
-- **Remaining scope:** Phase 3+ (native engine compilation + shader validation) and any unrelated
-  refactors are intentionally not started.
+- **Remaining scope:** shaders (M5/M6), smoke tests (M7), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work — intentionally not started in this Phase 3A.1 session.

@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 namespace eng {
 

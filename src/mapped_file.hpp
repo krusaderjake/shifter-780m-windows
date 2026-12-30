@@ -4,7 +4,7 @@
 //   Windows: CreateFileW(2) + GetFileSizeEx(3) + CreateFileMappingW(3) +
 //            MapViewOfFile(3) + UnmapViewOfFile(3)/CloseHandle(3)
 //
-// The POSIX fd is retained on Windows via _open_osfhnd(3) so pread/pwrite/
+// The POSIX fd is retained on Windows via _open_osfhandle(3) so pread/pwrite/
 // posix_fadvise and the EXL3 scatter contract work unchanged across platforms:
 // a genuine fd lets upload_stage_fd / release_exl3_page_cache keep using their
 // existing ::pread(fd, ...) / posix_fadvise(sh.fd, ...) code paths.
@@ -25,6 +25,7 @@
 #    define WIN_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include "posix_shim.hpp"   // genuine _open_osfhandle / _get_osfhandle / _close
 #else
 #  include <fcntl.h>
 #  include <sys/mman.h>
@@ -74,14 +75,14 @@ private:
   const uint8_t *base_ = nullptr;
   std::size_t size_ = 0;
 #if defined(_WIN32)
-  HANDLE h_ = INVALID_HANDLE_VALUE; // CreateFile handle (NULL after _open_osfhnd)
+  HANDLE h_ = INVALID_HANDLE_VALUE; // CreateFile handle (retained after _open_osfhandle)
   HANDLE m_ = INVALID_HANDLE_VALUE; // CreateFileMapping handle
 #endif
 };
 
 #if defined(_WIN32)
 inline MappedFile::MappedFile(const std::filesystem::path &p) {
-  HANDLE h = CreateFileW(p.c_str_w(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+  HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE)
     throw std::runtime_error("cannot open " + p.string() + " on Windows");
@@ -104,10 +105,10 @@ inline MappedFile::MappedFile(const std::filesystem::path &p) {
   }
   base_ = static_cast<const uint8_t *>(map);
   // Convert the CreateFile handle to a POSIX fd so pread/pwrite/posix_fadvise
-  // work unchanged. _open_osfhnd consumes h (sets *h to NULL) on success.
-  int fd = _open_osfhnd(&h, 0);
+  // work unchanged. _open_osfhandle returns a genuine fd (HANDLE unchanged).
+  int fd = _open_osfhandle((void*)h);
   fd_ = fd;
-  h_ = h; // NULL on success (fd owns the file object); original handle if _open_osfhnd failed
+  h_ = h; // original CreateFile handle (still valid after _open_osfhandle)
   m_ = m;
 }
 #else

@@ -25,6 +25,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# On Windows the windows.h min()/max() macros are defined whenever the
+# windows.h include chain is pulled in (posix_shim.hpp via vk.cpp, or
+# checkpoint.hpp). /DNOMINMAX suppresses them so the genuine std::min /
+# std::max template calls compile. Applied globally so every target that
+# includes windows.h stays consistent with the engine target.
+if(MSVC)
+  add_compile_options(/DNOMINMAX)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -117,7 +126,7 @@ target_link_libraries(engine PRIVATE Vulkan::Vulkan)
 #   MSVC  : /std:c++20 /W3; lacks -Wshadow (no direct port of Linux flags).
 #   clang-cl / GCC : the existing Linux flags pass through unchanged.
 if(MSVC)
-  target_compile_options(engine PRIVATE /std:c++20 /W3)
+  target_compile_options(engine PRIVATE /std:c++20 /W3 /DNOMINMAX)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_compile_options(engine PRIVATE -std=c++20 -Wall -Wextra -Wshadow
     -Wno-missing-field-initializers)
@@ -149,8 +158,10 @@ target_link_libraries(vk_device_test PRIVATE Vulkan::Vulkan)
 add_executable(gdn_split_test tests/gdn_split_test.cpp)
 add_executable(kv_layout_test tests/kv_layout_test.cpp)
 add_executable(fa_slice_test tests/qwen36_fa_slice.cpp)
+target_include_directories(fa_slice_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # fa_slice_gpu: test + vk.cpp, -DTEST_FA_GPU, -lvulkan
 add_executable(fa_slice_gpu tests/qwen36_fa_slice.cpp src/vk.cpp)
+target_include_directories(fa_slice_gpu PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_options(fa_slice_gpu PRIVATE -DTEST_FA_GPU)
 target_link_libraries(fa_slice_gpu PRIVATE Vulkan::Vulkan)
 # vk_diagnostic: standalone Windows-port Vulkan device diagnostic (M6).
@@ -161,8 +172,19 @@ target_link_libraries(vk_diagnostic PRIVATE Vulkan::Vulkan)
 # Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
 # (vk_diagnostic) is deferred to kruserver where the SDK exists.
 add_executable(vk_diag_report_test tests/vk_diag_report_test.cpp src/vk_diag_report.cpp)
-target_compile_options(vk_diagnostic PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
-target_compile_options(vk_diag_report_test PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
+# vk_diagnostic / vk_diag_report_test warning flags. clang/GCC keep the Linux
+# flags; MSVC uses /W3 (the /Wextra /Wshadow flags below are invalid cl.exe
+# args and abort with D8021). /DNOMINMAX is supplied globally (add_compile_options).
+if(MSVC)
+  target_compile_options(vk_diagnostic PRIVATE /W3)
+  target_compile_options(vk_diag_report_test PRIVATE /W3)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  target_compile_options(vk_diagnostic PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
+  target_compile_options(vk_diag_report_test PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
+else()
+  target_compile_options(vk_diagnostic PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
+  target_compile_options(vk_diag_report_test PRIVATE -Wall -Wextra -Wshadow -Wno-missing-field-initializers)
+endif()
 
 # ---------------------------------------------------------------------------
 # HSA / HIP / ROCm / CUDA: explicitly OUT OF SCOPE for the Windows port.

@@ -10,25 +10,7 @@
 #include <cstring>
 #include <fstream>
 #if defined(_WIN32)
-// Narrow Windows portability abstractions for the pread-based upload path.
-// The genuine UCRT <sys/types.h> (from the Windows SDK) already defines
-// off_t / ssize_t, so only define them here when a genuine declaration is
-// absent (guarded with the standard _OFF_T_DEFINED / _SSIZE_T_DEFINED flags).
-#ifndef _OFF_T_DEFINED
-using off_t = __int64;
-#endif
-#ifndef _SSIZE_T_DEFINED
-using ssize_t = int;
-#endif
-extern "C" {
-  int _read(int fd, void *buf, unsigned count);
-  long _lseek(int fd, long offset, int whence);
-}
-inline ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
-  if (_lseek(fd, (long)offset, 0) == (long)offset)   // SEEK_SET == 0
-    return _read(fd, buf, (unsigned)count);
-  return (ssize_t)-1;
-}
+#include "posix_shim.hpp"
 #else
 #include <unistd.h>
 #endif
@@ -212,7 +194,6 @@ void driver_type_name(VkDriverId t, std::string& o) {
     case VK_DRIVER_ID_MESA_DOZEN:
     case VK_DRIVER_ID_MESA_NVK:
     case VK_DRIVER_ID_MESA_HONEYKRISP:
-    case VK_DRIVER_ID_MESA_ETNAVK:
     case VK_DRIVER_ID_GOOGLE_SWIFTSHADER:
     case VK_DRIVER_ID_GGP_PROPRIETARY:
     case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:

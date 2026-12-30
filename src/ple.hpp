@@ -20,7 +20,11 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
+#if defined(_WIN32)
+#  include "posix_shim.hpp"
+#else
+#  include <unistd.h>
+#endif
 #include <unordered_map>
 #include <vector>
 

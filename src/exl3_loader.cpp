@@ -26,10 +26,17 @@
 #include <mutex>
 #include <regex>
 #include <set>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <thread>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
+#if defined(_WIN32)
+#include "posix_shim.hpp"
+#endif
 
 namespace sq {
 
@@ -453,7 +460,11 @@ void Checkpoint::release_exl3_page_cache() const {
     keep.emplace_back(reinterpret_cast<const uint8_t *>(exl3EmbedBf16_),
                       size_t(config_.vocab) * config_.hidden * sizeof(uint16_t));
   if (ggufEmbed_) keep.emplace_back(ggufEmbed_, size_t(config_.vocab) * ggml_ref::row_bytes(ggufEmbedType_, config_.hidden));
+#if defined(__linux__)
   const size_t page = size_t(sysconf(_SC_PAGESIZE));
+#else
+  SYSTEM_INFO si{}; GetSystemInfo(&si); const size_t page = size_t(si.dwPageSize);
+#endif
   for (const auto &sh : shards_) {
     if (sh.fd() < 0 || sh.base() == nullptr || sh.size() == 0) continue;
     size_t from = 0;
