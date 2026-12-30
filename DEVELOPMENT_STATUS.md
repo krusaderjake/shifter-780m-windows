@@ -260,11 +260,43 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **M4 Root cause (two independent rejection gates, now empirically pinned by debug then reverted to committed source):** (1) **platform-shim gate** — `is_llama_gguf` returns `false` at `src\exl3_loader.cpp:1465` because the genuine CRT `fstat` returns **-1** (`st_size == 0`) for the HANDLE-backed fd on this Windows setup, so the GGUF path is never entered (this is why the "Magic"/loop/"magic_ok" debug markers never emitted despite being compiled into the rebuilt binary). (2) **architecture gate** — even if `fstat` worked, `gguf_config` (`exl3_loader.cpp:2033`) hard-rejects `arch != "qwen4exp"`; the model's `qwen35moe` fails this. The incompatibility is documented, not manufactured.
 - **M7 Git:** branch `windows-port`, HEAD `87939fb`, in sync with `origin/windows-port`. Committed **only** the two docs (`PHASE-3B.2B-KRUSE-ORNITH-COMPATIBILITY.md` + this status entry); 11.40 GiB weight under the gitignored LM Studio path; deferred test + probe artifacts left uncommitted.
 
+## Phase 3B.3A — Genuine Shifter Quant native build + SHI3 quantize/dequantize (Windows) **COMPLETE**
+
+- **Scope:** bounded — establish a working **native Windows** build of the genuine upstream
+  **Shifter Quant** library (`yufenghuang/shifter`, `components/shifter-quant`) and demonstrate
+  genuine **SHI3 quantize + dequantize** of a small numerical tensor. CPU-only; **no** CUDA;
+  **no** full model weights loaded or downloaded. Deferred `tests/qwen36_fa_slice.cpp` +
+  untracked probe artifacts left untouched. Documented in
+  `docs/windows-port/PHASE-3B.3A-SHIFTER-QUANT.md`.
+- **Toolchain (genuine):** MSVC 14.44.35207 (`19.44.35230.0`) via genuine `vcvars64.bat` dev
+  shell; CMake 3.31.6-msvc6 + bundled Ninja; Ninja generator, `Release`, `SHIFTER_QUANT_ENABLE_CUDA=OFF`
+  (CPU `src\core.cpp` links `src\cuda_stub.cpp`; no CUDA toolkit needed).
+- **Pinned upstream commit (reproducible):** `f4753117d3f1f8a93532f54162d0e319af31258a`
+  (`yufenghuang/shifter`, no tags); inspected at `...\Temp\shifter-quant-inspect\components\shifter-quant`.
+- **Upstream conformance:** the library's native CPU test `tests\test_core.cpp` (exact-equality
+  fixtures over every legal base/group) **PASSES** via `ctest` (`portable_core`, exit 0).
+- **Genuine SHI3 (not fabricated):** generic `Format.shi(3, group=8)` → descriptor
+  `shi3-g8-a3s0-d0-s-raw-v1` (base_bits=3, group_size=8, group_signed=1, **shift_bits=0**,
+  14 bytes/32-weight block); named preset `shi3-g2-int1-v1` present. Per the numerical contract,
+  SHI3 is the zero-shift case `raw = 2^m*q + r` with `m=3`.
+- **SHI3 demo (`scripts\windows\shi3_quant_demo.py`, genuine binding, ABI v3) — all checks PASS:**
+  density exactly **3.5 bits/weight** (896 bytes/2048); relative RMS error **0.0026**; cosine
+  **0.9928** (realistic for 3-bit); determinism (identical packed bytes on re-quant); C-API
+  `shq_pack`+`shq_decode_i8` on one 32-weight block matches oracle `raw = 8q + r` **exactly**.
+- **M5 SHI3 runtime requirements (from `src\checkpoint.*`):** the engine consumes the shifter-quant
+  library via `sq::Codec::SHI4P` (`shi4-g8-planar-v1`, `P=clamp(16q+r)`); SHI3 is a genuine runtime
+  codec on the same ABI-v3 native library and the `shq_*` API, addressed by generic descriptor
+  `Format.shi(3, group=8)` rather than a fixed enum — not yet wired into the engine's `sq::Codec`
+  enum (currently only the planar `SHI4P` variant).
+- **Git:** branch `windows-port`, HEAD `b42e264`, in sync with `origin/windows-port`. Committed
+  **only** the two docs + the SHI3 demo script (`scripts\windows\shi3_quant_demo.py`); deferred
+  test + probe artifacts left uncommitted.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
   build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
-  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)** all **COMPLETE** —
+  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize** all **COMPLETE** —
   committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
   `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
   (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,
