@@ -9,7 +9,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#if defined(_WIN32)
+// Narrow Windows portability abstractions for the pread-based upload path.
+// This MSVC BuildTools install lacks <io.h> and <sys/types.h>; the _read/_lseek
+// entry points in msvcrt are CRT-ex symbols, so declare them directly.
+using off_t = __int64;
+using ssize_t = int;
+extern "C" {
+  int _read(int fd, void *buf, unsigned count);
+  long _lseek(int fd, long offset, int whence);
+}
+inline ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+  if (_lseek(fd, (long)offset, 0) == (long)offset)   // SEEK_SET == 0
+    return _read(fd, buf, (unsigned)count);
+  return (ssize_t)-1;
+}
+#else
 #include <unistd.h>
+#endif
 
 namespace vk {
 
@@ -43,25 +60,22 @@ void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
   out.deviceID = prop.deviceID;
   out.deviceType = prop.deviceType;
   out.apiVersion = prop.apiVersion;
-  out.driverName = prop.driverName;
   out.driverVersion = prop.driverVersion;
-  out.driverType = prop.driverType;
 
   VkPhysicalDeviceMemoryProperties mem{};
   vkGetPhysicalDeviceMemoryProperties(phys, &mem);
   for (uint32_t i = 0; i < mem.memoryHeapCount; ++i) {
     DeviceCaps::Heap h;
-    h.index = mem.memoryHeaps[i].index;
+    h.index = i;
     h.size = mem.memoryHeaps[i].size;
     h.flags = mem.memoryHeaps[i].flags;
-    h.memoryLimits = mem.memoryHeaps[i].memoryLimits;
     out.heaps.push_back(h);
     bool local = h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     (local ? out.deviceLocalBytes : out.hostBytes) += h.size;
   }
   for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
     DeviceCaps::MemType t;
-    t.index = mem.memoryTypes[i].index;
+    t.index = i;
     t.properties = mem.memoryTypes[i].propertyFlags;
     out.memoryTypes.push_back(t);
   }
@@ -70,7 +84,8 @@ void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 mp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
-    if (vkGetPhysicalDeviceMemoryProperties2(phys, &mp2) == VK_SUCCESS) {
+    {
+      vkGetPhysicalDeviceMemoryProperties2(phys, &mp2);
       for (uint32_t i = 0; i < mem.memoryHeapCount; ++i) {
         bool local = (out.heaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
         (local ? out.deviceLocalBudget : out.hostBudget) += budget.heapBudget[i];
@@ -108,22 +123,18 @@ void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
     vkGetPhysicalDeviceFeatures(phys, &f);
     feat_add(out.features, f.sparseBinding, "sparseBinding");
     feat_add(out.features, f.sparseResidencyBuffer, "sparseResidencyBuffer");
-    feat_add(out.features, f.sparseResidencyBufferLinear, "sparseResidencyBufferLinear");
-    feat_add(out.features, f.sparseBindingPartialResidency, "sparseBindingPartialResidency");
     out.sparseBinding = f.sparseBinding;
     out.sparseResidencyBuffer = f.sparseResidencyBuffer;
-    out.sparseResidencyBufferLinear = f.sparseResidencyBufferLinear;
-    out.sparseBindingPartialResidency = f.sparseBindingPartialResidency;
 
     // Enumerate device extensions so optional capability queries can be gated
     // on whether the driver actually exposes them (never inferred from the
     // device name or vendor ID).
     uint32_t ne = 0;
-    vkEnumerateDeviceExtensions(phys, nullptr, &ne, nullptr);
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
     std::vector<VkExtensionProperties> exts;
     if (ne) {
       exts.resize(ne);
-      vkEnumerateDeviceExtensions(phys, nullptr, &ne, exts.data());
+      vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, exts.data());
       out.extensions.reserve(ne);
       for (auto &e : exts)
         out.extensions.emplace_back(e.extensionName);
@@ -133,7 +144,6 @@ void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
     // subgroupSize -> shader integer dot product. Each link is set explicitly
     // so the tail property structs are returned in one call.
     VkPhysicalDeviceShaderIntegerDotProductProperties dotp{};
-    VkPhysicalDeviceSubgroupSizeProperties subgroupSize{};
     VkPhysicalDeviceSubgroupProperties subgroup{};
     VkPhysicalDeviceMaintenance3Properties m3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
     VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
@@ -141,25 +151,24 @@ void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
 
     m4.pNext = &m3;
     m3.pNext = &subgroup;
-    subgroup.pNext = &subgroupSize;
-    subgroupSize.pNext = &dotp;
+    subgroup.pNext = &dotp;
     dotp.pNext = nullptr;
-    if (vkGetPhysicalDeviceProperties2(phys, &props) == VK_SUCCESS) {
+    {
+      vkGetPhysicalDeviceProperties2(phys, &props);
       // Subgroup size/operations are core Vulkan 1.1; guard the read on the
       // device API version rather than an extension.
-      const bool haveSubgroup = props.apiVersion >= VK_API_VERSION_1_1;
+      const bool haveSubgroup = prop.apiVersion >= VK_API_VERSION_1_1;
       out.subgroupReported = haveSubgroup;
       if (haveSubgroup) {
-        out.subgroupSize = subgroupSize.subgroupSize;
-        out.subgroupSizeCustom = subgroupSize.subgroupSizeCustom;
-        out.subgroupOps = subgroup.subgroupOperations;
+        out.subgroupSize = subgroup.subgroupSize;
+        out.subgroupOps = subgroup.supportedOperations;
       }
       // Integer dot product is core Vulkan 1.3, otherwise the extension.
       const bool haveDot = has_ext(exts, "VK_EXT_shader_integer_dot_product")
-                           || props.apiVersion >= VK_API_VERSION_1_3;
+                           || prop.apiVersion >= VK_API_VERSION_1_3;
       if (haveDot) {
         out.integerDotProduct = true;
-        out.integerDot4x8Accelerated = dotp.integerDotProduct4x8Accelerated;
+        out.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedUnsignedAccelerated;
       }
     }
 
@@ -172,7 +181,7 @@ void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
 }
 
 namespace {
-void devtype_name(VkDeviceType t, std::string& o) {
+void devtype_name(VkPhysicalDeviceType t, std::string& o) {
   switch (t) {
     case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: o = "integrated"; break;
     case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: o = "discrete"; break;
@@ -180,12 +189,31 @@ void devtype_name(VkDeviceType t, std::string& o) {
     default: o = "other"; break;
   }
 }
-void driver_type_name(VkDriverType t, std::string& o) {
+void driver_type_name(VkDriverId t, std::string& o) {
   switch (t) {
-    case VK_DRIVER_TYPE_AMD: o = "amd"; break;
-    case VK_DRIVER_TYPE_LINUX: o = "linux"; break;
-    case VK_DRIVER_TYPE_WINDOWS: o = "windows"; break;
-    case VK_DRIVER_TYPE_MACOS: o = "macos"; break;
+    case VK_DRIVER_ID_AMD_PROPRIETARY:
+    case VK_DRIVER_ID_AMD_OPEN_SOURCE:
+      o = "amd"; break;
+    case VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS:
+      o = "windows"; break;
+    case VK_DRIVER_ID_MOLTENVK:
+      o = "macos"; break;
+    case VK_DRIVER_ID_MESA_RADV:
+    case VK_DRIVER_ID_MESA_LLVMPIPE:
+    case VK_DRIVER_ID_MESA_TURNIP:
+    case VK_DRIVER_ID_MESA_V3DV:
+    case VK_DRIVER_ID_MESA_PANVK:
+    case VK_DRIVER_ID_MESA_VENUS:
+    case VK_DRIVER_ID_MESA_DOZEN:
+    case VK_DRIVER_ID_MESA_NVK:
+    case VK_DRIVER_ID_MESA_HONEYKRISP:
+    case VK_DRIVER_ID_MESA_ETNAVK:
+    case VK_DRIVER_ID_GOOGLE_SWIFTSHADER:
+    case VK_DRIVER_ID_GGP_PROPRIETARY:
+    case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA:
+      o = "linux"; break;
+    case VK_DRIVER_ID_MAX_ENUM:
+      o = "unknown"; break;
     default: o = "other"; break;
   }
 }
@@ -562,7 +590,7 @@ Gpu::~Gpu() {
   vkDeviceWaitIdle(device_);
   if (pipeCache_) {
     if (!pipeCachePath_.empty()) {
-      uint32_t sz = 0;
+      size_t sz = 0;
       if (vkGetPipelineCacheData(device_, pipeCache_, &sz, nullptr) == VK_SUCCESS &&
           sz > 0 && sz != pipeCacheInitSize_) {
         std::vector<char> data(sz);
@@ -1080,7 +1108,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   sci.codeSize = code.size();
   sci.pCode = reinterpret_cast<const uint32_t *>(code.data());
   VkShaderModule module;
-  check(vkCreateShaderModule(device_, &sci, nullptr, &module), spv.c_str());
+  check(vkCreateShaderModule(device_, &sci, nullptr, &module), spv.string().c_str());
   modules_.push_back(module);
 
   int bucket = 0;
@@ -1117,7 +1145,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   Pipeline p;
   VkPipelineCache cache = (hasExecProps_ && (dumpStats_ || wantIsa)) ? VK_NULL_HANDLE : pipeCache_;
   check(vkCreateComputePipelines(device_, cache, 1, &cpi, nullptr, &p.pipeline),
-        spv.c_str());
+        spv.string().c_str());
   pipelines_.push_back(p.pipeline);
   p.push = pushBytes;
   p.name = spv.filename().string();

@@ -77,11 +77,11 @@ struct DeviceCaps {
   // Identity.
   std::string name;
   uint32_t vendorID = 0, deviceID = 0;
-  VkDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+  VkPhysicalDeviceType deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
   uint32_t apiVersion = 0;
   std::string driverName;
   uint32_t driverVersion = 0;
-  VkDriverType driverType = VK_DRIVER_TYPE_UNKNOWN;
+  VkDriverId driverType = VK_DRIVER_ID_MAX_ENUM;
 
   // Compute queue (the queue family the engine selects).
   bool computeQueue = false;
@@ -115,7 +115,7 @@ struct DeviceCaps {
   // unsupported device is never inferred as having subgroups from the 32 default.
   uint32_t subgroupSize = 32;
   bool subgroupSizeCustom = false;
-  VkSubgroupFlags subgroupOps = 0;
+  VkSubgroupFeatureFlags subgroupOps = 0;
   bool subgroupReported = false;
 
   // Cooperative matrix (VK_KHR_cooperative_matrix).

@@ -77,10 +77,15 @@ Write-Host "RAM     : $([math]::Round($totalRam/1GB,1)) GB total physical"
 
 # Available storage on the system drive (C:).
 $driveC = Get-PSDrive C -ErrorAction SilentlyContinue
-if ($driveC) {
-    Write-Host "Free storage (C:) : $([math]::Round($driveC.Total/1GB,1)) GB total, $([math]::Round($driveC.Used/1GB,1)) GB used"
+if ($driveC -and ($driveC.PSObject.Properties.Name -contains 'Capacity')) {
+    Write-Host "Free storage (C:) : $([math]::Round($driveC.Capacity/1GB,1)) GB total, $([math]::Round($driveC.Used/1GB,1)) GB used"
 } else {
-    Write-Host "Free storage (C:) : <unavailable>"
+    $vol = (Get-Volume | Where-Object { $_.DriveLetter -eq 'C' } | Select-Object -First 1)
+    if ($vol) {
+        Write-Host "Free storage (C:) : $([math]::Round($vol.Size/1GB,1)) GB total (free space unavailable)"
+    } else {
+        Write-Host "Free storage (C:) : <unavailable>"
+    }
 }
 
 # GPU names (enumerate every video controller; integrated GPUs may appear as
@@ -110,7 +115,7 @@ foreach ($name in ($required + $optional)) {
 foreach ($c in $checks) {
     $kind = if ($required -contains $c.Tool) { "required" } else { "optional" }
     $status = if ($c.Result.Present) { "present" } else { "missing" }
-    Write-Host ("  [{0,-8}] {1,-14} {2}" -format $kind, $c.Tool, $status)
+    Write-Host ("  [{0,-8}] {1,-14} {2}" -f $kind, $c.Tool, $status)
 }
 
 # ---------------------------------------------------------------------------
@@ -138,14 +143,14 @@ if ($vulkanInfo) {
     Write-Host "  Physical devices : $($devices.Count)"
 
     foreach ($d in $devices) {
-        Write-Host ("  Device : {0} (driver {1}, type {2})" -format $d.deviceName, $d.driverName, $d.deviceType)
+        Write-Host ("  Device : {0} (driver {1}, type {2})" -f $d.deviceName, $d.driverName, $d.deviceType)
         Write-Host "    Driver version : $($d.driverVersion)"
         Write-Host "    API version    : $($d.apiVersion)"
         Write-Host "    Compute queue  : $(if ($d.queues) { 'available'; else { 'none' } })"
         # Memory heaps and types (reliable source for UMA capacity).
         Write-Host "    Memory heaps   : $($d.memoryHeaps.Count)"
         foreach ($h in $d.memoryHeaps) {
-            Write-Host ("      heap {0}: {1} bytes, flags {2}" -format $h.index, $h.size, $h.flags)
+            Write-Host ("      heap {0}: {1} bytes, flags {2}" -f $h.index, $h.size, $h.flags)
         }
         # Extensions: cooperative matrix, external memory, global priority.
         $exts = $d.extensions
@@ -203,7 +208,7 @@ if (-not $JsonOnly) {
     foreach ($c in $checks) {
         $kind = if ($required -contains $c.Tool) { "required" } else { "optional" }
         $status = if ($c.Result.Present) { "present" } else { "missing" }
-        $sb.AppendLine("  [{0,-8}] {1,-14} {2}" -format $kind, $c.Tool, $status) | Out-Null
+        $sb.AppendLine("  [{0,-8}] {1,-14} {2}" -f $kind, $c.Tool, $status) | Out-Null
     }
     $sb.AppendLine() | Out-Null
     $sb.AppendLine("== Vulkan required features (src/vk.cpp) ==") | Out-Null
