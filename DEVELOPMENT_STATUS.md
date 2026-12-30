@@ -120,10 +120,41 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   validation deferred to `kruserver`.
 - **Portability blocker resolved:** the mmap reads are no longer deferred.
 
+## Phase 2A — compile validation of the Vulkan core (COMPLETE)
+
+- **COMPLETE** — committed at `244e7cf` and pushed to `origin/windows-port`; the branch is in
+  sync with the remote and the working tree carries the Phase 2B fixes (see below).
+- `src/vk.cpp` (vulkan-dependent core) + the pure-C++ `vk::Gpu`/report logic compile against the
+  genuine Vulkan-Headers (Khronos) with the `cxxcompat` C-runtime shim: exit 0, 0 real
+  `error C####` (the earlier incomplete-shim errors were patched via `fix*.ps1`).
+
+## Phase 2B — genuine toolchain + GPU execution (IN PROGRESS)
+
+- **M3 genuine port fixes validated** (cross-checked against the genuine Khronos headers; all
+  are correct, none are stub-only): `src/vk.hpp` type renames (`VkDeviceType→
+  VkPhysicalDeviceType`, `VkDriverType→VkDriverId`, `VkSubgroupFlags→VkSubgroupFeatureFlags`);
+  `src/vk.cpp` `gather_device_caps` fixes (`index`→loop-index, dropped nonexistent
+  `memoryLimits`/`prop.driverName`/`prop.driverType`, `vkEnumerateDeviceExtensionProperties`,
+  `supportedOperations`/`integerDotProduct4x8BitPackedUnsignedAccelerated` field names,
+  `size_t sz` for `vkGetPipelineCacheData`, `spv.string().c_str()`, `VK_DRIVER_ID_*` cases);
+  the Windows `pread` shim for `Gpu::upload_stage_fd` (`::pread` genuinely used at lines 1018/1035).
+- **M2 toolchain BLOCKER (documented):** this MSVC is BuildTools (core-SDT) — has the C++ STL +
+  linker but **no C runtime headers** (`float.h`, etc.); the `cxxcompat` shim is the pragmatic
+  dependency. Genuine fix = install the *Desktop Development with C++* workload; network is
+  unavailable so it cannot be done this session.
+- **M5 runtime BLOCKER (documented):** no `libvulkan.dll` anywhere; the Vulkan ICD registry is
+  empty. The AMD Radeon 780M driver (`32.0.32031.5009`) is installed but the AMD Adrenes Vulkan
+  loader/ICD is not registered. Genuine fix = install + register the AMD Vulkan loader; requires
+  network access.
+
 ## Current milestone and next action
 
-- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation** and **Phase 1B mmap port**
-  both **COMPLETE** — committed and pushed to `origin/windows-port`; the branch is in sync
-  with the remote and the working tree is clean.
-- **Next action:** Phase 2 — Windows Vulkan device detection and compatibility.
-  Phase 3+ and unrelated refactors are not started.
+- **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**, and
+  **Phase 2A compile validation** both **COMPLETE** — committed and pushed to
+  `origin/windows-port`; the branch is in sync with the remote. The working tree carries the
+  Phase 2B genuine port fixes (`prefight.ps1`, `src/vk.cpp`, `src/vk.hpp`) plus the
+  `PHASE-2B-CHECKPOINT.md` recorded in `docs/windows-port/`.
+- **Next action:** Phase 2B — resolve the two documented blockers (install the full Desktop C++
+  MSVC workload to compile *without* the cxxcompat shim; obtain + register the AMD Vulkan loader)
+  so the diagnostic can be linked and executed on the 780M, then commit a normal push. Phase 3+
+  and unrelated refactors are not started.
