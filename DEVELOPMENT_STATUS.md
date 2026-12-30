@@ -292,11 +292,47 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   **only** the two docs + the SHI3 demo script (`scripts\windows\shi3_quant_demo.py`); deferred
   test + probe artifacts left uncommitted.
 
+## Phase 3B.3B — Recover SHI3 Verification and Bounded GGUF Tensor Reading **COMPLETE**
+
+- **Scope:** bounded numerical verification + extraction of one real Ornith bf16 expert tensor.
+   CPU-only; **no** full model reads, **no** full model conversion, **no** GPU shader
+   implementation.
+- **M2 (corrected SHI3 demo) — PASS:** `scripts\windows\shi3_quant_demo.py` now computes the
+   spec'd `relative_rms = np.linalg.norm(weights - deq) / np.linalg.norm(weights)` (L2-norm ratio)
+   and prints it alongside the mean-square `rel`; a failed check now yields **nonzero exit (1)**,
+   all-pass yields **0**. Re-ran: all checks PASS, **EXIT=0**; `relative_rms` (L2 ratio) **0.119109**
+   < 0.5.
+- **M3 (existing GGUF parser) — reused:** the `gguf` pip package is unavailable (not reinstalled,
+   per instruction). Reused the repo's bounded reference parser `parse_gguf` from
+   `tools\pack_qwen4_shi4.py` (mmap read-only, page-on-demand; parses only the header, metadata,
+   and tensor **descriptors** — never tensor values). Confirmed grammar from the official spec:
+   metadata type **7 BOOL**, **8 STRING**, **9 ARRAY**; strings are uint64-length-prefixed with
+   no null terminator; arrays carry a uint32 element type + uint64 count.
+- **M4 (bounded file access) — enforced:** every inspection uses
+   `mmap(f.fileno(), 0, access=mmap.ACCESS_READ)` (maps the address space, pages load on demand —
+   never materializes the 37/29 GB shard into RAM); tensor *values* are read only via a single
+   bounded `seek`+`read` capped at 8192 bytes here (well under the 1 MiB limit); file size comes
+   from `os.fstat` metadata; 64-bit tensor offsets validated (`off >= data_start`); a hard
+   64 MiB metadata budget aborts-and-reports if exceeded. No `open(...).read()`, no
+   `Path.read_bytes()`, no full-shard NumPy loads, no repeated background polling.
+- **M5 (one real Ornith bf16 tensor) — PASS:** extracted from shard
+   `Ornith-1.5-35B-A3B-bf16-00001-of-00002.gguf`. Model metadata: `general.name = "Ornith 1.5 35B
+   A3B"`, architecture `qwen35moe`; **249** bf16 tensors, **69** expert-weight (`*_exps.weight`).
+   Selected tensor: **`blk.0.ffn_down_exps.weight`**, ggml type **30 = BF16**, shape
+   `[256, 2048, 512]` (256 experts × per-expert `[2048, 512]`), absolute file offset
+   **1084629760**, `data_start = 10969632`. Read **8192 bytes** (4096 bf16 elements) — a genuine
+   contiguous `[8, 512]` submatrix of expert 0. BF16→FP32 via the exact `x << 16` projection
+   (verified against 1.0/3.0/0.5/-4.0). Quantized with the genuine Shifter Quant
+   `Format.shi(3, group=8)` → `shi3-g8-a3s0-d0-s-raw-v1`. Results: density **3.5 bits/weight**
+   (1792 bytes / 2048); **relative RMS = 0.137926** (< 0.5); **cosine similarity = 0.990477**
+   (> 0.99); determinism **PASS**. Reproducible fixture saved: `fixtures\ornith_shi3_g8_fixture.json`.
+- **M6 (checkpoint):** this section; git commit + normal push to `origin/windows-port` below.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
   build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
-  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize** all **COMPLETE** —
+  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading** all **COMPLETE** —
   committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
   `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
   (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,

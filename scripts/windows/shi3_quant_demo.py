@@ -12,6 +12,7 @@ then run:  python scripts\windows\shi3_quant_demo.py
 import ctypes as C
 import numpy as np
 import shifter_quant as sq
+import sys
 
 FAILS = []
 
@@ -112,11 +113,18 @@ def main():
     rms = np.sqrt(np.mean(np.square(diff)))
     orig_norm = np.sqrt(np.sum(np.square(weights)))
     rel = rms / (orig_norm + 1e-30)
+    # Corrected relative RMS per assignment spec: L2-norm ratio (not mean-of-squares).
+    relative_rms = (
+        np.linalg.norm(weights - deq)
+        / np.linalg.norm(weights)
+    )
     print("\n[5] Reconstruction error:")
-    print(f"    RMS absolute error = {rms:.6f}")
-    print(f"    relative to signal = {rel:.6f}")
+    print(f"    RMS absolute error (mean sq) = {rms:.6f}")
+    print(f"    relative RMS (L2 norm ratio) = {relative_rms:.6f}")
+    print(f"    relative-to-signal (mean sq) = {rel:.6f}")
     # SHI3-G8 should reconstruct to a small fraction of the scale.
-    check("reconstruction is a meaningful fraction of weight scale", rel < 0.5)
+    check("reconstruction is a meaningful fraction of weight scale",
+          relative_rms < 0.5, f"{relative_rms:.6f}")
 
     # 6. Cosine similarity between original and reconstructed.
     cs = np.sum(weights * deq) / (orig_norm *
@@ -136,7 +144,11 @@ def main():
     print("\n[extra] Direct C-API SHI3-G8 integer round-tr (shq_pack/shq_decode):")
     c_api_roundtrip()
 
-    print("\n" + ("=" * 50) + "\n" + f"SHI3 demonstration: {'PASS' if not FAILS else str(FAILS)}")
+    print("\n" + ("=" * 50) + "\n" +
+          f"SHI3 demonstration: {'PASS' if not FAILS else 'FAIL'} " +
+          (f"(failed: {FAILS})" if FAILS else ""))
+    # Nonzero exit code on any failed verification condition.
+    sys.exit(1 if FAILS else 0)
 
 
 if __name__ == "__main__":
