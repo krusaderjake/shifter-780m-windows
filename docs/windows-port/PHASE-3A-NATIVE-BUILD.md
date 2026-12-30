@@ -54,8 +54,12 @@ changes. No fabricated validation.
 - Record: 122 required shaders, 122 compiled, 122 validated. Output dir `build\spv\`; representative sizes e.g. `act_a4.spv` 13020 B, `vit_qkv_rope.spv` ~4.5 KB, total ~3.57 MB.
 - Successful SPIR-V validation does NOT establish GPU dispatch or model inference; that is the next assignment's scope.
 
-## M7 — Native smoke tests
-- Engine launch / version, Vulkan device enumeration, shader artifact discovery, existing device + mapped-file tests, genuine logical device creation where supported without a model.
+## M7 — Native smoke tests **COMPLETE** (Phase 3A.3)
+- `tests\gpu_compute_smoke_test.cpp` + dedicated CMake target `gpu_compute_smoke_test` (M4). Exercises the **production `vk::Gpu` abstraction** end-to-end on the genuine AMD Radeon 780M: physical-device enumeration → device selection → logical device → compute queue → buffer allocation + device addresses → genuine compiled SPIR-V pipeline → compute dispatch → host-coherent readback → independent result verification.
+- **Workload:** `src\shaders\combine.comp` residual vector-add (`x[d] += y[d]`), an elementwise arithmetic kernel — no model weights, no GGUF, deterministic, minimal GPU memory. With `wts==0, K==0` the shader computes `x[d] = x[d] + y[d]`; input `x[d]=float(d+1)`, `y[d]=1.0` → expected `out[d]=float(d+2)`. For `d < 2^24 every value is exactly representable in IEEE-754 single precision, so the comparison is exact (no tolerance). The CPU only writes the inputs; the GPU performs the `+=`, so a passing result proves the dispatch actually ran on the device.
+- **Verified:** 256- and 512-element runs both MATCH exactly; exit 0. Repeated across **5 separate process invocations** (1 initial + 3 repeatability + 1 post-clean-reconfigure + 1 with the Khronos validation layer enabled) — all identical PASS, exit 0, no validation errors.
+- **Reproducible command:** `cmake --build build --config Release --target gpu_compute_smoke_test` then `build\gpu_compute_smoke_test.exe` from `build\`.
+- Scope: genuine GPU compute execution + numeric-correctness smoke test (not model inference). M8 (`build.ps1` wiring) and M9 (final docs/commit/push) remain.
 
 ## M8 — Reproducible build workflow
 - `scripts\windows\build.ps1` init genuine VS env, discover deps, compile engine + shaders, predictable output, accurate exit codes.
@@ -70,4 +74,4 @@ changes. No fabricated validation.
 ## Next action
 - **M3/M4 engine build + link COMPLETE** (see M3). **M5 shader compilation + M6 SPIR-V validation now COMPLETE** (Phase 3A.2) — see M5/M6 below: 122 `*.comp` compiled via `cmake --build build --target spv`, all 122 validated with `spirv-val --target-env vulkan1.3` (0 fail).
 - **Phase 3A.2 narrow scope:** only native shader compilation + validation was this session's objective. Auxiliary C++ test compilation and model inference (M7+) remain deferred. The `tests/qwen36_fa_slice.cpp` `_Float16` work is preserved uncommitted for the next assignment.
-- **Next assignment (not started here):** real AMD Radeon 780M Vulkan compute execution + runtime smoke testing (M7), then `scripts\windows\build.ps1` wiring (M8), then final docs + commit + push (M9).
+- **Next assignment (not started here):** `scripts\windows\build.ps1` wiring (M8), then final docs + commit + push (M9).

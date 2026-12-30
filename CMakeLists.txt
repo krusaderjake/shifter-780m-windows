@@ -168,6 +168,17 @@ target_link_libraries(fa_slice_gpu PRIVATE Vulkan::Vulkan)
 # test-independent; compiles vk.cpp + vk_diagnostic.cpp, links -lvulkan.
 add_executable(vk_diagnostic src/vk_diagnostic.cpp src/vk.cpp)
 target_link_libraries(vk_diagnostic PRIVATE Vulkan::Vulkan)
+# gpu_compute_smoke_test: native Windows Vulkan compute smoke test (Phase 3A.3).
+# test + vk.cpp, links -lvulkan. Exercises the production vk::Gpu abstraction
+# (device select, logical device, compute queue, buffer + device address, genuine
+# compiled SPIR-V pipeline, compute dispatch, host-coherent readback) on the real
+# AMD Radeon 780M. Builds only this target: cmake --build build --target gpu_compute_smoke_test.
+add_executable(gpu_compute_smoke_test tests/gpu_compute_smoke_test.cpp src/vk.cpp)
+target_link_libraries(gpu_compute_smoke_test PRIVATE Vulkan::Vulkan)
+target_include_directories(gpu_compute_smoke_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(gpu_compute_smoke_test PRIVATE /W3)
+endif()
 # vk_diag_report_test: pure C++ report + classification (no vulkan.h).
 # Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
 # (vk_diagnostic) is deferred to kruserver where the SDK exists.

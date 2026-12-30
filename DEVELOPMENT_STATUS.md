@@ -157,7 +157,7 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Linker environment resolved:** the genuine `LIB` = MSVC `lib\x64` + Windows SDK `ucrt\x64` + `um\x64`; `kernel32.lib` present at `um\x64`. The previous `LNK1181 cannot open input file 'kernel32.lib'` came from a hand-constructed LIB path beneath the Windows SDK Include dir.
 - Verified portability: `src/posix_shim.hpp` (genuine UCRT `_open_osfhandle`/`_get_osfhandle`/`_close`), `mapped_file.hpp` (`_open_osfhandle` retains the CreateFile handle, closed in the destructor), guarded `<unistd.h>` (prefill.cpp, ple.hpp), `SYSTEM_INFO` page-size on Windows (exl3_loader.cpp), `#DNOMINMAX` (CMakeLists.txt).
 - Committed to `origin/windows-port` (normal push); working tree clean.
-- **Remaining scope:** smoke tests (M7), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work. (Shaders M5/M6 completed in Phase 3A.2 — see *Phase 3A.2* below.)
+- **Remaining scope:** smoke tests (M7, see *Phase 3A.3* below), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work. (Shaders M5/M6 completed in Phase 3A.2 — see *Phase 3A.2* below.)
 
 ## Phase 3A.2 — Native shader compilation + validation **COMPLETE**
 
@@ -166,6 +166,14 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - Engine shader-load path verified: `<exe_dir>/spv/<name>.spv` (default `spv` = `build\spv`, `main.cpp`); base-name `.comp`→`.spv` mapping matches all engine-referenced shaders (122 comp ↔ 122 spv, exact set-match).
 - Linux `src\shaders\build.sh` left intact. `build/` is gitignored; no binaries committed.
 - **Scope note:** validated SPIR-V does not establish 780M GPU dispatch or model inference — that is the next assignment.
+
+## Phase 3A.3 — Native Vulkan compute execution smoke test **COMPLETE**
+
+- **M7:** `tests\gpu_compute_smoke_test.cpp` + CMake target `gpu_compute_smoke_test` (genuine AMD Radeon 780M, vendor `0x1002`, integrated `type=1`). Exercises the **production `vk::Gpu` abstraction** end-to-end: physical-device enumeration → device selection → logical device → compute queue → buffer allocation + device addresses → genuine compiled SPIR-V pipeline → compute dispatch → host-coherent readback → independent result verification.
+- **Workload:** `src\shaders\combine.comp` residual vector-add (`x[d] += y[d]`) — elementwise arithmetic, no model weights, no GGUF, deterministic, minimal GPU memory. Input `x[d]=float(d+1)`, `y[d]=1.0` → expected `out[d]=float(d+2)`; exact (no tolerance) for `d < 2^24`. CPU writes only inputs; the GPU performs the `+=`, so a PASS proves the dispatch ran on the device.
+- **Verified:** 256- and 512-element runs both MATCH exactly; exit 0. **5 separate process invocations** (initial + 3 repeatability + post-clean-reconfigure + 1 with the Khronos validation layer enabled) — all identical PASS, exit 0, no validation errors.
+- **Reproducible:** `cmake --build build --config Release --target gpu_compute_smoke_test`; `VULKAN_SDK=C:\VulkanSDK\1.4.370.0`; VS amd64 dev shell.
+- Scope: genuine GPU compute execution + numeric-correctness smoke test (not model inference). M8 (`build.ps1` wiring) and M9 (final docs/commit/push) remain.
 
 ## Current milestone and next action
 
