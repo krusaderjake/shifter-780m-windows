@@ -184,6 +184,39 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Scope was build reproducibility only** — NOT model inference, NOT auxiliary test compilation/repair. Deferred `tests/qwen36_fa_slice.cpp` `_Float16` work and untracked probe artifacts left uncommitted.
 
 
+## Phase 3B.1A — Inference readiness assessment (bounded, docs-only) **COMPLETE**
+
+- **Scope:** read-only assessment — which architectures/formats/quantizations the engine
+  supports, whether the Windows port is inference-ready, and a recommended first inference
+  candidate. **No** model download, **no** inference, **no** test repair, **no** production C++
+  edits, **no** system config changes. Documented in
+  `docs/windows-port/PHASE-3B-INFERENCE-READINESS.md`.
+- **A. Architectures (3 supported, source-demonstrated):** `qwen4exp`
+  (`isQwen4_`, `qwen4_moe_text`, `src\qwen4.cpp`, vision+engram+MTP+QSA), `inkling2_loop_text`
+  (`isInkling_`, `src\inkling.cpp`, loop MoE + DSpark), `qwen35` (`src\checkpoint.cpp` profile/
+  fmt recognition). Recognition via `shifter.schema` profile + `config.modelType` → gate →
+  dispatch; a whole llama.cpp GGUF recognized when `general.architecture` set (no `shifter.schema`).
+- **B. Codecs (source-demonstrated):** SHI4/SQ4/SQ5/SQ6 (int4–int8 scalar), I8 (int8-channel /
+  Q8_0), BF16, F32, EXL3 (trellis), and general GGML quanta (Q4_0…Q8_0, IQ*, F16) — from the
+  `Codec` enum in `checkpoint.hpp` + `codec_bits`/`row_bytes` in `checkpoint.cpp`.
+- **C. Windows readiness:** every portability-sensitive link in the load→dispatch path is
+  genuine-Windows-API or standard C++20 and already compiled/validated on the 780M (Phase 3A):
+  `MappedFile` (`CreateFileW/CreateFileMappingW/MapViewOfFile`), `posix_shim.hpp` (genuine UCRT
+  `_open_osfhandle`/`_get_osfhandle`/`_close`; `open`→`CreateFileW`, `pread`→`ReadFile`), guarded
+  `<unistd.h>`, `SYSTEM_INFO` page guard, `#DNOMINMAX`. The single unverified step is real-weight
+  decode (Phase 4).
+- **D. Local candidates (bounded search, no download):** HuggingFace cache holds only Inkling
+  companion pieces — `dspark-Inkling-2-Mini-Q8_0.gguf` (0.37 GB, DSpark drafter, I8) and
+  `mmproj-Inkling-2-Mini-F16.gguf` (0.60 GB, F16 vision projector). **No full standalone
+  checkpoint present.**
+- **E. Recommended first candidate:** **Inkling-2-Mini SHI4** (`chrisjaustin/Inkling-2-Mini-SHI4-
+  GGUF`, ~16.7 GiB, smallest supported, exercises the engine's signature SHI4 format). Proposed
+  invocation (next phase, not run here): `build\engine.exe --model models/inkling2/Inkling-2-Mini-SHI4.gguf --ids <tok> --gen 32`; serving form `python serve.py --model … --draft …/Inkling-2-Mini-DSpark.gguf` (auto `--spec-k 7`); launcher `scripts\serve-inkling.sh`.
+- **F. Deferred work preserved:** `tests/qwen36_fa_slice.cpp` `_Float16` (inference-critical FA
+  prefill slice) left uncommitted/unrepaired; untracked probe artifacts left in place.
+- **Git:** branch `windows-port`, HEAD `fc0db17`, in sync with `origin/windows-port`. Commit only
+  the two docs (this phase); no force/amend. Next phase is Phase 4 (real-weight inference).
+
 ## Current milestone and next action
 
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
