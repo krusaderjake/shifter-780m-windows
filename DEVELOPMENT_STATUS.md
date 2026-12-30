@@ -157,7 +157,15 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Linker environment resolved:** the genuine `LIB` = MSVC `lib\x64` + Windows SDK `ucrt\x64` + `um\x64`; `kernel32.lib` present at `um\x64`. The previous `LNK1181 cannot open input file 'kernel32.lib'` came from a hand-constructed LIB path beneath the Windows SDK Include dir.
 - Verified portability: `src/posix_shim.hpp` (genuine UCRT `_open_osfhandle`/`_get_osfhandle`/`_close`), `mapped_file.hpp` (`_open_osfhandle` retains the CreateFile handle, closed in the destructor), guarded `<unistd.h>` (prefill.cpp, ple.hpp), `SYSTEM_INFO` page-size on Windows (exl3_loader.cpp), `#DNOMINMAX` (CMakeLists.txt).
 - Committed to `origin/windows-port` (normal push); working tree clean.
-- **Remaining scope:** shaders (M5/M6), smoke tests (M7), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work.
+- **Remaining scope:** smoke tests (M7), `build.ps1` wiring (M8), final docs (M9); plus the deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work. (Shaders M5/M6 completed in Phase 3A.2 — see *Phase 3A.2* below.)
+
+## Phase 3A.2 — Native shader compilation + validation **COMPLETE**
+
+- **M5/M6 (Phase 3A.2):** `cmake --build build --target spv` compiled all **122 `src\shaders\*.comp`** shaders to `build\spv\*.spv` via genuine `glslc --target-env=vulkan1.3 -O -Isrc\shaders` (exact mirror of `src\shaders\build.sh`; exit 0, no warnings). All **122** validated with genuine `spirv-val.exe --target-env vulkan1.3` → **122 pass / 0 fail**. Output dir `C:\Users\kruse\shifter-780m-windows\build\spv\` (~3.57 MB, 122 artifacts).
+- Toolchain verified genuine: `glslc` (shaderc 2026.5 / spirv-tools 2026.5) and `spirv-val` (SPIRV-Tools 2026.5) from `C:\VulkanSDK\1.4.370.0\Bin`; `VULKAN_SDK` set. The 2026.5 tools emit SPIR-V binary v1.6; correct validation target env is `vulkan1.3` (matches the shaders' compile env), not a `spv1.3` ceiling.
+- Engine shader-load path verified: `<exe_dir>/spv/<name>.spv` (default `spv` = `build\spv`, `main.cpp`); base-name `.comp`→`.spv` mapping matches all engine-referenced shaders (122 comp ↔ 122 spv, exact set-match).
+- Linux `src\shaders\build.sh` left intact. `build/` is gitignored; no binaries committed.
+- **Scope note:** validated SPIR-V does not establish 780M GPU dispatch or model inference — that is the next assignment.
 
 ## Current milestone and next action
 

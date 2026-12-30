@@ -41,11 +41,18 @@ changes. No fabricated validation.
 ## M4 — Native engine linking
 - Link `build\engine.exe` x64 against genuine `vulkan::vulkan` loader; no HSA/HIP/CUDA.
 
-## M5 — Shader compilation
-- Compile `src\shaders\*.comp`/`*.glsl` → `build\spv\*.spv` via genuine `glslc --target-env=vulkan1.3 -O` (mirrors `src\shaders\build.sh`). Inventory: 122 `.comp` + 4 `.glsl`.
+## M5 — Shader compilation **COMPLETE** (Phase 3A.2)
+- `cmake --build build --target spv` compiled all **122 `*.comp`** shaders to `build\spv\*.spv` via genuine `glslc --target-env=vulkan1.3 -O -Isrc\shaders` (exact mirror of `src\shaders\build.sh`; the 4 `.glsl` files are `#include` dependencies, compiled as transitive deps, not standalone). Exit 0; no warnings/errors. Output dir: `C:\Users\kruse\shifter-780m-windows\build\spv\` (122 artifacts, ~3.57 MB total).
+- Driven by the existing CMake `spv` custom target (CMakeLists.txt lines 89-114); the engine loads `<exe_dir>/spv/<name>.spv` (`main.cpp` default `spv` = `build\spv`), and the base-name `.comp`→`.spv` mapping matches every shader the engine references at runtime (quant, h512_rot, gemv_i8, fit_rotate/rows/stats, dspark/qwen4/inkling/vit variants). Set-equality check: 122 comp ↔ 122 spv, exact match.
+- Reproducible command (genuine SDK; glslc + spirv-val both genuine, shaderc 2026.5 / spirv-tools 2026.5):
+  `cmake --build build --target spv`
+- Linux `src\shaders\build.sh` left intact and unmodified.
 
-## M6 — SPIR-V validation
-- Validate generated artifacts via genuine `spirv-val`.
+## M6 — SPIR-V validation **COMPLETE** (Phase 3A.2)
+- Every one of the 122 generated `*.spv` validated with genuine `spirv-val.exe` via `spirv-val <file> --target-env vulkan1.3` → **122 pass / 0 fail**.
+- Tooling note: the 2026.5 spirv-tools emit SPIR-V binary version 1.6; the correct validation target env is `vulkan1.3` (matches the shaders' `--target-env=vulkan1.3`). A hard `spv1.3` ceiling fails with "Invalid SPIR-V binary version 1.6 for target environment SPIR-V 1.3"; `vulkan1.3` accepts the 1.6 binary and validates it cleanly.
+- Record: 122 required shaders, 122 compiled, 122 validated. Output dir `build\spv\`; representative sizes e.g. `act_a4.spv` 13020 B, `vit_qkv_rope.spv` ~4.5 KB, total ~3.57 MB.
+- Successful SPIR-V validation does NOT establish GPU dispatch or model inference; that is the next assignment's scope.
 
 ## M7 — Native smoke tests
 - Engine launch / version, Vulkan device enumeration, shader artifact discovery, existing device + mapped-file tests, genuine logical device creation where supported without a model.
@@ -61,5 +68,6 @@ changes. No fabricated validation.
 - `prefill.cpp` unconditional `<unistd.h>` include (unused) — likely Windows portability fix (remove/guard).
 
 ## Next action
-- **M3/M4 engine build + link COMPLETE** (see M3). Next scope per Phase 3A: compile `src\shaders\*.comp`/`*.glsl` → `build\spv\*.spv` via `glslc -fshader-stage=<stage> -O --target-env=vulkan1.3` (M5), validate with `spirv-val` (M6), run smoke tests without a model (M7), wire into `scripts\windows\build.ps1` (M8), then document + commit + push (M9).
-- **Phase 3A.1 narrow scope:** only the native `engine.exe` was in this session's objective; comprehensive shader validation (M5/M6), auxiliary test compilation, and model inference (M7+) are deferred to subsequent assignments. The `tests/qwen36_fa_slice.cpp` `_Float16` work is preserved uncommitted for the next assignment.
+- **M3/M4 engine build + link COMPLETE** (see M3). **M5 shader compilation + M6 SPIR-V validation now COMPLETE** (Phase 3A.2) — see M5/M6 below: 122 `*.comp` compiled via `cmake --build build --target spv`, all 122 validated with `spirv-val --target-env vulkan1.3` (0 fail).
+- **Phase 3A.2 narrow scope:** only native shader compilation + validation was this session's objective. Auxiliary C++ test compilation and model inference (M7+) remain deferred. The `tests/qwen36_fa_slice.cpp` `_Float16` work is preserved uncommitted for the next assignment.
+- **Next assignment (not started here):** real AMD Radeon 780M Vulkan compute execution + runtime smoke testing (M7), then `scripts\windows\build.ps1` wiring (M8), then final docs + commit + push (M9).
