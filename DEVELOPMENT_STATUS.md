@@ -244,8 +244,15 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **M7 Git:** committed **only** the two docs (`PHASE-3B.1B-ACQUISITION.md` + this status entry); the
    14.43 GiB weight under gitignored `models/`; deferred test + probe artifacts left uncommitted.
 
-## Current milestone and next action
+## Phase 3B.2A — First inference proof-of-concept (memory-gated; evidence-based preflight rejection) **COMPLETE**
 
+- **Scope:** bounded proof-of-concept — whether the `Inkling-2-Mini` SHI4 checkpoint can be safely loaded by the native engine and emit one token on the 780M. **Memory-gated, evidence-based**; a documented preflight rejection is the acceptable outcome. Read-only preflight only; no unrelated process terminated, no BIOS/page-file/driver/service change, no new model downloaded. Deferred `tests/qwen36_fa_slice.cpp` + untracked probe artifacts left untouched. Documented in `docs/windows-port/PHASE-3B.2A-FIRST-INFERENCE.md`.
+- **M5 Empirical run (decisive):** `build\engine.exe --model models/inkling2/Inkling-2-Mini-SHI4.gguf --ids 760,6511,314 --gen 1`. The weight resident commits at `eng::Model` construction (before `--ids`), so the memory gate is observable regardless of ids; because the BPE tokenizer is gated, **placeholder** ids (valid token indices) were used **transparently**. Output: `resident 16.31 GiB, state 3.7 MiB, kv 38400.0 MiB (204800 pos, **sparse paged**); load 30.2 s; pos 0 484 ms -> 0; pos 1 14433.96 ms -> 0; error vkQueueSubmit failed: VkResult -4 (`VK_ERROR_DEVICE_FAILED`); exit 1. The load succeeded (machine committed 16.31 GiB via swap; eager KV sparse-paged); the decode path failed because the machine is at **0 KB free physical RAM with no page file**. The emitted token is meaningless (placeholder ids); the *load + memory gate* is the real finding.
+- **M4 Memory feasibility — now empirically CONFIRMED, still "NOT practical":** 16.31 GiB resident exceeds the 12.69 GiB device-local VRAM budget, and the machine has 0 KB free physical RAM + **disabled page file** (no commit headroom) → decode failed `VK_ERROR_DEVICE_FAILED`. Corroborates the Phase 3B.1B source-estimated finding with a real engine run.
+- **M6 Genuine token IDs — documented blocker:** the Inkling BPE is gated on every non-gated route (`intuit/Inkling-2-Mini-tokenizer` → HTTP 401; no HF token/cache; `unsloth`/`chrisjaustin` SHI4 repos → no sidecar tokenizer; base `intuit/Inkling-2-Mini` → gated; GitHub `intuit/Inkling-2-Mini` → 404; PyPI `inkling2` → unavailable). The GGUF embeds only `tokenizer.chat_template` + `tokenizer.ggml.pre`, no BPE merges.
+- **M7 Git:** branch `windows-port`, HEAD `8ef45a2`, in sync with `origin/windows-port`. Committed **only** the two docs (`PHASE-3B.2A-FIRST-INFERENCE.md` + this status entry); 14.43 GiB weight under gitignored `models/`; deferred test + probe artifacts left uncommitted.
+
+## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
   build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
