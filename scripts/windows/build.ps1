@@ -33,6 +33,17 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Initialize the genuine Visual Studio developer environment (MSVC toolchain).
+# A BuildTools-only install has no cl/link/dumpbin/lib on PATH unless the
+# developer shell is launched in-process. This is the only supported way to
+# obtain the genuine compiler, SDK, and helper tools on PATH here.
+$VsDevShell = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1"
+if (Test-Path $VsDevShell) {
+    & $VsDevShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+} else {
+    Write-Host "  VS dev shell not found at: $VsDevShell" -ForegroundColor Yellow
+}
+
 # Repo root: one level up from scripts\windows\.
 $RepoRoot = (Get-Location).Path | Split-Path -Parent | Split-Path -Parent
 if (-not (Test-Path (Join-Path $RepoRoot "CMakeLists.txt"))) {
@@ -57,6 +68,10 @@ function Get-Compiler($Tool) {
     $c = Test-Command $Tool
     if ($c.Present) { return $c }
     if ($Tool -eq "msvc") {
+        # Genuine MSVC discovered via the launched dev shell (cl.exe on PATH).
+        $c = Test-Command "cl.exe"
+        if ($c.Present) { return $c }
+        # Fallback: locate the compiler via vswhere.
         $vs = Get-Command vswhere.exe -ErrorAction SilentlyContinue
         if ($vs) {
             $v = (& $vs.Path -latest -Products * -Format Value 2>$null | Out-String).Trim()
@@ -91,7 +106,7 @@ function Test-VulkanLoader() {
 # ---------------------------------------------------------------------------
 # 1. Prerequisites. Fail fast, no auto-installs.
 # ---------------------------------------------------------------------------
-Write-Host "`n== Prerequisites (" -ForegroundColor Cyan; $Config) ==" -ForegroundColor Cyan
+Write-Host ("`n== Prerequisites (" + $Config + ") ==") -ForegroundColor Cyan
 
 $required = @("cmake", "ninja", "glslc", "clang-cl", "python")
 $compilers = @("msvc", "clang-cl")
@@ -107,7 +122,7 @@ $checks += [pscustomobject]@{ Tool = "vulkan-loader"; Result = (Test-VulkanLoade
 
 foreach ($c in $checks) {
     $status = if ($c.Result.Present) { "present" } else { "missing" }
-    Write-Host ("  {0,-14} {1} {2}" -format $c.Tool, $status, $c.Result.Path)
+    Write-Host ("  " + $c.Tool.PadRight(14) + "  " + $status + "  " + $c.Result.Path)
 }
 
 $missing = @($checks | Where-Object { -not $_.Result.Present } | ForEach-Object { $_.Tool })
@@ -127,7 +142,7 @@ if (-not $KeepOldResult) {
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 $cmakeArgs = @("-B", $OutDir, "-DCMAKE_BUILD_TYPE=$Config", "-G", "Ninja")
-Write-Host ("  cmake {0}" -format ($cmakeArgs -join ' '))
+Write-Host ("  cmake " + ($cmakeArgs -join ' '))
 cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Host "`nConfigure FAILED (cmake exit $LASTEXITCODE)" -ForegroundColor Red
@@ -151,15 +166,15 @@ Write-Host "`n== Artifacts ==" -ForegroundColor Cyan
 $engine = Join-Path $OutDir "engine.exe"
 if (Test-Path $engine) {
     $engSize = [int]((Get-Item $engine).Length / 1KB)
-    Write-Host ("  engine   : {0} ({1} KB)" -format $engine, $engSize)
+    Write-Host ("  engine   : " + $engine + " (" + $engSize + " KB)")
 } else {
     Write-Host "  engine   : MISSING (build/engine.exe)" -ForegroundColor Red
 }
 $spvDir = Join-Path $OutDir "spv"
 if (Test-Path $spvDir) {
     $spv = Get-Item $spvDir\*.spv
-    Write-Host ("  shaders  : {0} SPIR-V files in {1}" -format $spv.Count, $spvDir)
-    Write-Host ("  .stamp   : {0}" -format (Join-Path $spvDir ".stamp"))
+    Write-Host ("  shaders  : " + $spv.Count + " SPIR-V files in " + $spvDir)
+    Write-Host ("  .stamp   : " + (Join-Path $spvDir ".stamp"))
 } else {
     Write-Host "  shaders  : MISSING ($spvDir)" -ForegroundColor Red
 }

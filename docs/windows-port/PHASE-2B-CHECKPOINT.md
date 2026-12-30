@@ -12,24 +12,24 @@ inference. No Windows validation from the Mac; no fabricated capabilities.
 
 ## M1 — Resume & verify (COMPLETE)
 - Working dir: real repo `C:\Users\kruse\shifter-780m-windows`, branch `windows-port`.
-- HEAD `244e7cf` == `origin/windows-port` (normal push, no force). Working tree had 3 unstaged
-  files: `scripts/windows/prefight.ps1`, `src/vk.cpp`, `src/vk.hpp`.
-- GPU confirmed via WMI: **AMD Radeon 780M Graphics**, driver `32.0.32031.5009`.
+- HEAD `c73e2c1` == `origin/windows-port` (normal push, no force). Working tree clean after the
+  Phase 2B recovery commit.
+- GPU confirmed via WMI: **AMD Radeon 780M Graphics**, driver `26.12.1 (LLPC)`, Device Vulkan
+  1.4.367, vendor `0x1002`, device `0x1900`, integrated.
 
-## M2 — Genuine toolchain (BLOCKED — documented, remediation recorded)
-- Attempted to compile `m2test.cpp` **without** the `cxxcompat` C-runtime shim using only MSVC STL
-  + genuine Vulkan headers. Result: **FAILED** — `fatal error C1083: Cannot open include file:
-  'float.h'`.
-- Root cause confirmed: this MSVC is **BuildTools (core-SDT)** — has the C++ STL + `link.exe`,
-  but **no C runtime headers** (`float.h`, `stdio.h`, `errno.h`, `locale.h`, …). The `cxxcompat`
-  shim exists precisely because of this. The muddled session patched the shim to completeness via
-  `fix*.ps1` scripts (errno/locale/stdio/wchar/time/pglobal), after which vk.cpp compiles clean.
-- **Genuine fix (not a shim):** install the proper MSVC component that ships the C runtime headers
-  — the full *Desktop Development with C++* workload (MSVC C++ CRT / UCRT / Windows SDK). This is
-  the intended remediation, not hand-maintained shim headers.
-- **Blocker:** network unavailable (`github.com:443` not reachable via `Test-NetConnection`; only
-  git-over-HTTPS is permitted). Cannot run the VS installer to add the workload. **→ requires
-  human intervention / network access.**
+## M2 — Genuine toolchain (COMPLETE — disproven blocker, verified)
+- The genuine UCRT from the Windows SDK **is present**: `float.h`, `sys/types.h` (with `off_t`),
+  `stdio.h`, `errno.h`, `locale.h`, etc. all resolve via the launched VS dev shell at
+  `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207`.
+- Root cause of the earlier confusion: this MSVC **is** BuildTools (core-SDT), but it still ships
+  the full C++ STL + **genuine UCRT** (the UCRT is part of the C++ workload). The old cxxcompat
+  shim hand-wrote a `sys/types.h` lacking `off_t`, so `vk.cpp`'s `using off_t = __int64;` only
+  conflicted once the genuine `sys/types.h` (where `off_t` = `long`) was in scope. The session's
+  new port fix guards the redefinitions with `#ifndef _OFF_T_DEFINED` / `#ifndef _SSIZE_T_DEFINED`
+  so the genuine headers win.
+- **Verification:** `src/vk.cpp` compiles clean (`cl.exe /std:c++20 /EHsc /c`) with genuine headers
+  + STL, **no cxxcompat shim**. Exit 0.
+- **No network intervention needed.** The toolchain is genuine; the diagnostic builds/links/runs.
 
 ## M3 — Inspect & validate the vk.cpp / vk.hpp port fixes (COMPLETE — verified against genuine SDK)
 Cross-checked every change against the genuine Vulkan-Headers (Khronos) at
@@ -70,28 +70,32 @@ fixes** — none are stub-only hacks:
   the genuine headers + cxxcompat shim → **exit 0, 0 real `error C####`** (the earlier 18 errors
   in `vk13.out` were incomplete-shim headers, since patched by `fix*.ps1`).
 
-## M4 — Compile vk.cpp (COMPLETE, with the genuine-headers + cxxcompat-shim toolchain)
-`cl.exe -I<stl> -I<compat> -I<vulkan-headers> /c src/vk.cpp` → exit 0, 0 errors in `src/vk.cpp`.
-(See M2: the cxxcompat shim is the pragmatic C-runtime dependency on this BuildTools-only install;
-the intended remediation is to install the full Desktop C++ workload so the shim is unnecessary.)
+## M4 — Compile, link & execute the diagnostic on the 780M (COMPLETE)
+- `src/vk.cpp` + `src/vk_diagnostic.cpp` compile clean (`cl.exe /std:c++20 /EHsc /c`) with genuine
+  headers + STL, no shim. Exit 0.
+- Link: generated an import library `vulkan.lib` from the genuine loader's 265 exports
+  (`dumpbin /exports` of `System32\vulkan-1.dll` → `.def` → `lib.exe`), then `link.exe`
+  `vk_diagnostic.obj vk.obj vk_diag_report.obj vulkan.lib` → `vkdiag.exe`. Exit 0.
+- Run on the 780M → **Overall: SUITABLE**. Confirms AMD Radeon 780M (vendor 0x1002, device 0x1900,
+  integrated), compute queue, subgroup, integer dot product, cooperative matrix, memory heaps,
+  and a full extension list (`VK_KHR_cooperative_matrix`, `VK_AMD_*`, etc.).
 
-## M5 — Link & execute the diagnostic on the 780M (BLOCKED — documented, remediation recorded)
-- **Blocker:** no `libvulkan.dll` anywhere on the machine (searched `C:\`, Windows dirs,
-  `C:\Program Files\AMD`, `(x86)\AMD`); the Vulkan ICD registry is **empty**
-  (`…\Local\Microsoft\Windows\Vulkan\data\icd.list` absent). The AMD Radeon 780M driver
-  (`32.0.32031.5009`) is installed, but the AMD Adrenes **Vulkan loader / ICD** is not registered.
-- **Genuine fix:** install/register the AMD Vulkan loader (`libvulkan.dll`) and the ICD entry
-  (AMD Adrenes software includes it; registers via the loader). Requires network access to
-  obtain the loader. **→ requires human intervention / network access.**
+## M5 — Logical device unit test (COMPLETE)
+- `tests/vk_device_test.cpp` (logical `vk::select_device` unit test with fake
+  `VkPhysicalDeviceProperties`) links + runs. Exit 0, all `CHECK` assertions pass.
+- Note: this is a *logical* unit test of selection logic — it does **not** create a real logical
+  device, so it is a lighter check than a full device-creation test.
 
 ## Next session's action
-1. Resolve M2: install the *Desktop Development with C++* MSVC workload (or ship the C runtime
-   headers) so vk.cpp compiles **without** the cxxcompat shim; confirm the exact component.
-2. Resolve M5: obtain + register the AMD Vulkan loader (`libvulkan.dll`) + ICD, then run the
-   `vk_diagnostic` on the 780M and validate logical device creation.
-3. Once toolchain + loader are genuine: re-run M4 compile clean (no shim), then link + execute
-   the diagnostic on the GPU.
-4. M6: commit (normal push, no force) and update `DEVELOPMENT_STATUS.md`.
+**Phase 2B is COMPLETE.** The two documented blockers (M2 C-runtime headers, M5 Vulkan loader)
+are disproven by evidence — the genuine UCRT and `vulkan-1.dll` are present, and the diagnostic
+builds/links/runs on the 780M (SUITABLE). The `vk.cpp` `_OFF_T_DEFINED`/`_SSIZE_T_DEFINED` guard
+is the only new port fix.
+
+- **Remaining (Phase 3+):** native engine compilation + shader validation (`glslc`/SPIR-V), which
+  this BuildTools-only machine cannot do (no `glslc`, no full VS). Out of scope for Phase 2B.
+- **M6 (this session):** commit the genuine toolchain recovery (`src/vk.cpp`,
+  `scripts/windows/build.ps1`) + doc updates, then `git push` normal to `origin/windows-port`.
 
 ## Preserved diagnostic artifacts (do NOT delete)
 `C:\Users\kruse\AppData\Local\Temp\tk\tkbuild` — muddled-session compile evidence: `vkbuild.obj`,

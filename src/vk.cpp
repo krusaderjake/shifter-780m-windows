@@ -11,10 +11,15 @@
 #include <fstream>
 #if defined(_WIN32)
 // Narrow Windows portability abstractions for the pread-based upload path.
-// This MSVC BuildTools install lacks <io.h> and <sys/types.h>; the _read/_lseek
-// entry points in msvcrt are CRT-ex symbols, so declare them directly.
+// The genuine UCRT <sys/types.h> (from the Windows SDK) already defines
+// off_t / ssize_t, so only define them here when a genuine declaration is
+// absent (guarded with the standard _OFF_T_DEFINED / _SSIZE_T_DEFINED flags).
+#ifndef _OFF_T_DEFINED
 using off_t = __int64;
+#endif
+#ifndef _SSIZE_T_DEFINED
 using ssize_t = int;
+#endif
 extern "C" {
   int _read(int fd, void *buf, unsigned count);
   long _lseek(int fd, long offset, int whence);

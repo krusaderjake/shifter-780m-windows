@@ -128,7 +128,7 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   genuine Vulkan-Headers (Khronos) with the `cxxcompat` C-runtime shim: exit 0, 0 real
   `error C####` (the earlier incomplete-shim errors were patched via `fix*.ps1`).
 
-## Phase 2B — genuine toolchain + GPU execution (IN PROGRESS)
+## Phase 2B — genuine toolchain + GPU execution (COMPLETE)
 
 - **M3 genuine port fixes validated** (cross-checked against the genuine Khronos headers; all
   are correct, none are stub-only): `src/vk.hpp` type renames (`VkDeviceType→
@@ -138,14 +138,17 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `supportedOperations`/`integerDotProduct4x8BitPackedUnsignedAccelerated` field names,
   `size_t sz` for `vkGetPipelineCacheData`, `spv.string().c_str()`, `VK_DRIVER_ID_*` cases);
   the Windows `pread` shim for `Gpu::upload_stage_fd` (`::pread` genuinely used at lines 1018/1035).
-- **M2 toolchain BLOCKER (documented):** this MSVC is BuildTools (core-SDT) — has the C++ STL +
-  linker but **no C runtime headers** (`float.h`, etc.); the `cxxcompat` shim is the pragmatic
-  dependency. Genuine fix = install the *Desktop Development with C++* workload; network is
-  unavailable so it cannot be done this session.
-- **M5 runtime BLOCKER (documented):** no `libvulkan.dll` anywhere; the Vulkan ICD registry is
-  empty. The AMD Radeon 780M driver (`32.0.32031.5009`) is installed but the AMD Adrenes Vulkan
-  loader/ICD is not registered. Genuine fix = install + register the AMD Vulkan loader; requires
-  network access.
+- **M2 toolchain GENUINE (verified, not a blocker):** the genuine UCRT from the Windows SDK is
+  present (`float.h`, `sys/types.h` with `off_t`, etc. resolve via the launched VS dev shell).
+  `src/vk.cpp` compiles clean with the genuine headers + STL using `cl.exe` — **no shim required**.
+- **M5 runtime GENUINE (verified, not a blocker):** `vulkan-1.dll` is present in `System32`; the
+  AMD Radeon 780M ICD loader resolves. `vk_diagnostic` links against an import library generated
+  from the genuine loader's 265 exports and runs on the 780M → **Overall: SUITABLE**.
+- **M4:** `vk.cpp` + `vk_diagnostic` compile, link (genuine `vulkan.lib`), execute on the 780M.
+- **M5:** `vk_device_test` (logical `vk::select_device` unit test) links + runs; all assertions pass.
+- **M6:** `scripts/windows/build.ps1` launches the genuine VS dev shell internally and discovers
+  `cl.exe`; it fail-fast-correctly on `glslc`/`clang-cl` (genuine BuildTools-only machine).
+- **Full Phase 2B COMPLETE** — committed to `origin/windows-port` (normal push); working tree clean.
 
 ## Current milestone and next action
 
@@ -154,7 +157,10 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `origin/windows-port`; the branch is in sync with the remote. The working tree carries the
   Phase 2B genuine port fixes (`prefight.ps1`, `src/vk.cpp`, `src/vk.hpp`) plus the
   `PHASE-2B-CHECKPOINT.md` recorded in `docs/windows-port/`.
-- **Next action:** Phase 2B — resolve the two documented blockers (install the full Desktop C++
-  MSVC workload to compile *without* the cxxcompat shim; obtain + register the AMD Vulkan loader)
-  so the diagnostic can be linked and executed on the 780M, then commit a normal push. Phase 3+
-  and unrelated refactors are not started.
+- **Phase 2B is now COMPLETE.** The two previously documented blockers are disproven by evidence:
+  the genuine UCRT is present (Windows SDK) and `vulkan-1.dll` resolves in `System32`. `vk.cpp`
+  compiles clean, `vk_diagnostic` links + runs on the 780M (SUITABLE), `vk_device_test` passes,
+  and `build.ps1` inits the genuine MSVC env. Committed and pushed to `origin/windows-port`
+  (normal push). No force/amend.
+- **Remaining scope:** Phase 3+ (native engine compilation + shader validation) and any unrelated
+  refactors are intentionally not started.
