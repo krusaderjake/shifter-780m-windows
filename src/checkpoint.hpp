@@ -20,10 +20,18 @@ struct Error : std::runtime_error {
 
 // SHI4P: shi4-g8-planar-v1, P = clamp(16q + r): codes [N][K/2] in `core`,
 // group corrections [N][K/16] in `corrections`.
+// SHI3G8: shi3-g8-a3s0-d0-s-raw-v1: base_bits=3, group_size=8, signed base codes + signed
+// group corrections, shift_bits=0, transform=raw. Packed block = 14 bytes / 32 weights
+// (3.5 bits/weight, byte-padded). row_bytes uses exact block-byte arithmetic (k/32 * 14),
+// not derived from the coarse codec_bits(=3) base-bit count; scale is stored separately.
 // GGML: a llama.cpp GGUF quant type kept in the file's own block layout (ggmlType = ggml_type id).
-enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, EXL3, GGML, Resource };
-int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 0 otherwise
-std::size_t row_bytes(Codec c, uint64_t k);
+enum class Codec { BF16, F32, I8, SQ4, SQ5, SQ6, SHI4P, SHI3G8, EXL3, GGML, Resource };
+int codec_bits(Codec c); // 4/5/6 for SQ, 8 for I8, 3 for SHI3-G8 base bits, 0 otherwise
+std::size_t row_bytes(Codec c, uint64_t k); // exact block-byte accounting (SHI3-G8: k/32*14)
+// Canonical packed-weight descriptor for a codec ("" if none). The reverse mapping used by
+// the model-map reader; throws Error for an unsupported descriptor.
+Codec codec_from_descriptor(const std::string &s); // throws Error for unsupported descriptors
+const std::string codec_descriptor(Codec c);        // canonical descriptor, "" if none
 
 struct Bytes {
   const uint8_t *data = nullptr;

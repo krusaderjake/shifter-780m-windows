@@ -400,6 +400,60 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `origin/windows-port`; verify sync. Documented in
   `docs/windows-port/PHASE-3B.3B.2-GPU-NUMERICAL-VERIFICATION.md`.
 
+   `docs/windows-port/PHASE-3B.3B.2-GPU-NUMERICAL-VERIFICATION.md`.
+
+## Phase 3B.3C.1 — Genuine SHI3-G8 codec registered as a native `sq::Codec` (correct storage accounting) **COMPLETE**
+
+- **Scope:** bounded — register the genuine SHI3-G8 codec
+  (`shi3-g8-a3s0-d0-s-raw-v1`) as a native `sq::Codec::SHI3G8` with correct storage
+  accounting (`codec_bits`, `row_bytes`, descriptor round-trip), verified by a
+  self-contained synthetic codec-storage test. **No** full-model reads, **no** GPU
+  dispatch, **no** shader rebuild, **no** quantization of real weights; the production
+  `row_bytes(SHI3G8)` is unchanged by design. Documented in
+  `docs/windows-port/PHASE-3B.3C.1-CODEC-REGISTRATION.md`.
+- **New files (uncommitted, now committed):** `src/codec.cpp` (self-contained translation
+  unit for `codec_bits`/`row_bytes`/`codec_from_descriptor`/`codec_descriptor`; no
+  `Checkpoint` dependency) + `tests/shi3_g8_codec_test.cpp` (CMake target
+  `shi3_g8_codec_test`). **Modified:** `src/checkpoint.hpp` (new `Codec::SHI3G8` enum +
+  layout validation), `src/checkpoint.cpp` (`parse_map` SHI3 layout validation),
+  `CMakeLists.txt` (`shi3_g8_codec_test` target + `/W3`).
+- **M2 (codec foundation):** `codec_bits(SHI3G8)=3` (coarse base bits; exact allocation is
+  via `row_bytes`); `row_bytes(SHI3G8,k) = k/32*14` (14 bytes / 32-weight block = **3.5
+  bits/weight**; scale stored separately, **not** in `row_bytes`);
+  `codec_from_descriptor("shi3-g8-a3s0-d0-s-raw-v1")` → `SHI3G8` and
+  `codec_descriptor(SHI3G8)` → `"shi3-g8-a3s0-d0-s-raw-v1"` (canonical round-trip).
+  Existing codecs unchanged: `codec_bits(SQ4)=4/SQ5=5/SQ6=6/I8=8/SHI4P=4`;
+  `row_bytes(SQ4,32)=17/SQ5=21/SQ6=25` (the base formula `k/32*(4b+1)`);
+  `row_bytes(SHI4P,512)=256`, `BF16=1024`, `F32=2048` (512).
+- **M3 (test → PASS, exit 0):** `shi3_g8_codec_test.exe` — **all 62 checks PASS**, exit 0.
+  `codec_descriptor(SHI3G8)=shi3-g8-a3s0-d0-s-raw-v1`; `row_bytes(SHI3G8,32)=14`;
+  density **3.5 bits/weight** at 32/64/512/4096; 8×512 core packed payload = **1792**
+  bytes (core 1792 + scale_out 1024 + scale_in 8192); block-alignment rejection
+  (`k % 32 == 0`).
+- **M3.5 (crash fix — the decisive assignment):** the previous M3.5 check crashed at
+  `0xC0000409` (`STATUS_STACK_BUFFER_OVERRUN` / fail-fast) because its final assertion
+  called `codec_from_descriptor("q3")` — an unsupported descriptor → `throw Error` —
+  **without** a `try`/`catch`. The uncaught C++ exception hit `std::terminate` and the
+  process died hard (debug log stopping exactly at the prior check confirmed the cause;
+  it was an uncaught exception, **not** a stack overflow). Two fixes: (1) `q3`/`iq3`/
+  `gguf-q3` wrapped in `try`/`catch`, verifying **rejection** (SHI3 ≠ GGUF Q3/IQ3);
+  (2) `"shi4-g8-planar-v1"` removed from the `bad[]` unsupported set — it is a **valid**
+  SHI4P descriptor (returns `SHI4P`, does not throw).
+- **M3.6 (corrected pre-existing expectations):** the previous test asserted
+  `row_bytes(SQ4,32)=13/SQ5=17/SQ6=21` — wrong; the base formula yields **17/21/25**;
+  corrected. **M3.7 (self-consistency):** core 1792 + scale_out 1024 + scale_in 8192 made
+  internally consistent.
+- **M4 (temporary debug harness cleaned up):** `tests/shi3_g8_debug_run.cpp` + the
+  `shi3_g8_debug_run` CMake target served their purpose (isolated the crash, pinned the
+  root cause) and are **removed** (`.cpp` deleted, CMake target deleted). The
+  `.status\` probe artifacts remain uncommitted.
+- **Git:** branch `windows-port`, HEAD `a5ddbb5`, in sync with `origin/windows-port`.
+  Commit **only** the assignment files (`src/codec.cpp` new, `src/checkpoint.hpp`/`cpp`
+  modified, `tests/shi3_g8_codec_test.cpp` new, `CMakeLists.txt` modified, this doc +
+  this status entry); the deferred `tests\qwen36_fa_slice.cpp`, the `.status\` probes,
+  and the `*.obj`/`*.pdb`/`_gguf_inspect.py` artifacts left uncommitted. Normal push to
+  `origin/windows-port`; verify sync.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine

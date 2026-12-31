@@ -9,45 +9,9 @@ namespace sq {
 
 using json = nlohmann::json;
 
-int codec_bits(Codec c) {
-  switch (c) {
-  case Codec::SQ4: return 4;
-  case Codec::SQ5: return 5;
-  case Codec::SQ6: return 6;
-  case Codec::SHI4P: return 4;
-  case Codec::I8: return 8;
-  default: return 0;
-  }
-}
 
-std::size_t row_bytes(Codec c, uint64_t k) {
-  switch (c) {
-  case Codec::SQ4:
-  case Codec::SQ5:
-  case Codec::SQ6: return k / 32 * (4 * codec_bits(c) + 1);
-  case Codec::I8: return k;
-  case Codec::SHI4P: return k / 2;
-  case Codec::BF16: return k * 2;
-  case Codec::F32: return k * 4;
-  default: throw Error("row_bytes: unsupported codec");
-  }
-}
 
 namespace {
-Codec parse_codec(const std::string &s) {
-  if (s == "bf16") return Codec::BF16;
-  if (s == "fp32") return Codec::F32;
-  if (s == "int8-channel-v1" || s == "int8-channel-h512-v1" || s == "int8-channel-h256-v1" ||
-      s == "int8-channel-h128-v1")
-    return Codec::I8;
-  if (s == "sq4-g8-a1s1-v1") return Codec::SQ4;
-  if (s == "sq5-g8-a1s1-v1") return Codec::SQ5;
-  if (s == "sq6-g8-a1s1-v1") return Codec::SQ6;
-  if (s == "shi4-g8-planar-v1") return Codec::SHI4P;
-  if (s == "resource") return Codec::Resource;
-  throw Error("unsupported codec " + s);
-}
-
 // The map's storage names for expert stacks differ from the GGUF's.
 std::string gguf_name(const std::string &name, uint32_t layers) {
   static const std::regex re(R"((text|mtp)\.layers\.(\d+)\.moe\.experts\.0\.(gate|down)\.weight)");
@@ -247,7 +211,7 @@ void Checkpoint::parse_map(const std::string &text) {
   for (auto &w : m["weights"]) {
     Weight x;
     x.name = w["name"];
-    x.codec = parse_codec(w["codec"]);
+    x.codec = codec_from_descriptor(w["codec"]);
     x.core = w["core"];
     auto &shape = w["shape"];
     if (shape.size() == 2) {
@@ -275,6 +239,14 @@ void Checkpoint::parse_map(const std::string &text) {
       if (q["bits"] != 4 || q["group"] != 8 || q["append_bits"] != 4 || q["shift_bits"] != 0 ||
           q["saturation"] != "int8" || q["layout"] != "planar" || x.corrections.empty())
         throw Error("unsupported SHI4 layout on " + x.name);
+    } else if (x.codec == Codec::SHI3G8) {
+      // shi3-g8-a3s0-d0-s-raw-v1: base_bits=3, group_size=8, signed base codes + signed
+      // group corrections, shift_bits=0, transform=raw. 14-byte/32-weight block.
+      auto &q = w["quantization"];
+      if (q["bits"] != 3 || q["group"] != 8 || q["shift_bits"] != 0 || q["drop_lsb_bits"] != 0 ||
+          q["saturation"] != "none" || q["base_signed"] != true ||
+          q["correction"] != "unsigned_append" || q["transform"] != "raw")
+        throw Error("unsupported SHI3 layout on " + x.name);
     } else if (w.contains("quantization")) {
       auto &q = w["quantization"];
       if (q["group"] != 8 || q["append_bits"] != 1 || q["shift_bits"] != 1 ||

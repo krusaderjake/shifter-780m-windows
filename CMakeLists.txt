@@ -189,6 +189,17 @@ target_include_directories(gpu_shi3_smoke_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
   target_compile_options(gpu_shi3_smoke_test PRIVATE /W3)
 endif()
+# shi3_g8_codec_test: native codec-storage test for SHI3-G8 (Phase 3B.3C.1).
+# Self-contained codec contract: codec.cpp (codec_bits/row_bytes/codec_from_
+# descriptor/codec_descriptor) — no Checkpoint class, no model weights, no GPU
+# dispatch. Synthetic data only.
+add_executable(shi3_g8_codec_test tests/shi3_g8_codec_test.cpp src/codec.cpp)
+target_include_directories(shi3_g8_codec_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(shi3_g8_codec_test PRIVATE /W3)
+endif()
+
+
 # vk_diag_report_test: pure C++ report + classification (no vulkan.h).
 # Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
 # (vk_diagnostic) is deferred to kruserver where the SDK exists.
