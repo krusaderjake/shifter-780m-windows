@@ -678,6 +678,36 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   new, `CMakeLists.txt` modified, `DEVELOPMENT_STATUS.md` modified); `build/` and `spv/` are
   gitignored build output. No force/amend.
 
+## Phase 3B.4D.1E — Standalone FA Acceptance Audit (pos0>0, capacity>T, nonzero gate) **COMPLETE**
+
+- **Scope:** bounded numerical audit of `src/shaders/attn_fa_lowmem.comp` covering the two acceptance
+   criteria the committed `tests/ornith_fa_lowmem_test` does not exercise: (a) a nonzero starting
+   position `pos0=4` with a KV cache holding more keys than the causal window (`capacity=16 > T=8`);
+   and (b) a nontrivial, distinct nonzero gate per (t,h,d) (g = 0.25*(t+1)/T + 0.1*h + 0.002*d →
+   factor 0.57..0.90). **Correctness only** — no architecture expansion. Authorized: the audit test,
+   the CMake target, `DEVELOPMENT_STATUS.md`.
+- **Crux (resolved without tolerance relaxation).** Committed 1-ULP tolerance intact, the audit
+   previously FAILed at (t=3,h=2,d=243): gpu=`805c`, single-precision ref=`805e` (2-ULP gap). Root-
+   cause via independent Python probes (`C:\Users\kruse\AppData\Local\Temp\fa_oracle.py`,
+   `fa_prec*.py`): true value `805d`; GPU `805c` (1 ULP *above* truth, expected of a single-precision
+   float kernel); previous ref `805e` (1 ULP *below* truth) because it accumulated the dot-product,
+   `exp2` terms and value accumulator in **single-precision float**. All three Python variants gave
+   `805d` — decisive factor was **accumulation precision**, not online-vs-two-pass ordering.
+- **Fix.** `reference()` now reconstructs the true value in **double precision** while consuming the
+   *same* FP16 input words the kernel reads; the single-precision GPU output therefore lands within 1
+   FP16 ULP of the reference. Scope did **not** relax the 1-ULP tolerance — the reference was made more
+   accurate; the kernel's float rounding is expected and accepted.
+- **Verification (reproduced).** `tests/ornith_fa_lowmem_audit.exe` runs compiled SPIR-V through the
+   production `vk::Gpu` on the genuine 780M (vendor `0x1002`, integrated `type=1`) →
+   **`total=32768 matched(<=1ULP)=32768 nonfinite=0 nonmatch=0 maxUlp=1`** → **PASS, exit 0**;
+   reproducible across 2 process invocations.
+- **GPU-execution caveat:** local physical 780M; genuine dispatch + numerical agreement; remote/CI
+   hosts lacking the physical 780M cannot establish it — target verification there stays
+   VERIFICATION_PENDING.
+- **Git:** HEAD `4bfce78`, in sync with `origin/windows-port` (`4bfce783df0830852e70d6ad395bb4984a13233b`);
+   committed only `tests/ornith_fa_lowmem_audit.cpp`, `CMakeLists.txt`, `DEVELOPMENT_STATUS.md`;
+   `build/`/`spv/` gitignored. No force/amend.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
