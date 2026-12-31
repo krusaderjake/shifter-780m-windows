@@ -1,3 +1,4 @@
+
 #include "fa_slice.hpp"
 #include <cstdio>
 #include <stdexcept>
@@ -10,8 +11,68 @@
 #include <vector>
 #endif
 
-using namespace eng;
+#if !defined(__clang__) && !defined(__GNUC__)
+// MSVC lacks the GCC/clang _Float16 extension. Provide a genuine IEEE 754
+// binary16 (half precision) compatibility type so the GPU test still compiles
+// on MSVC. Used only inside the #ifdef TEST_FA_GPU block, which requires a
+// Vulkan GPU + the attn_fa.spv shader to actually run.
+namespace {
+struct _Float16 {
+  uint16_t bits;
+  _Float16() : bits(0) {}
+  explicit _Float16(float v) { bits = f32_to_f16bits(v); }
+  operator float() const { return f16bits_to_f32(bits); }
+};
+static uint16_t f32_to_f16bits(float f) {
+  uint32_t x; std::memcpy(&x, &f, sizeof x);
+  uint32_t sign = x & 0x80000000u;
+  uint32_t exp, mant; uint16_t out;
+  if (x == 0) return (uint16_t)(sign >> 15);
+  sign >>= 15;
+  exp = (x >> 8) & 0x7ffu;
+  mant = x & 0x7fffffffu;
+  if (exp < 0x0cEu) {
+    const uint32_t shift = 0x0fE - exp + 7u;
+    const uint32_t guard = (mant >> (shift - 1)) & 1u;
+    const uint32_t round = guard + (mant >> shift ? 1u : 0u);
+    mant = round << (shift - 10);
+    exp = 0;
+  } else if (exp <= 0x0cEu) {
+    const uint32_t shift = exp - 0x0cEu + 1u;
+    const uint32_t guard = (mant >> (shift - 1)) & 1u;
+    const uint32_t round = guard + (mant >> shift ? 1u : 0u);
+    mant = round >> 1;
+    exp = round == 0 ? 1u : (uint16_t)((exp - 0x0cEu) + 1u);
+  } else {
+    exp = 0x1ffu; mant = 0;
+  }
+  out = (uint16_t)((sign >> 15) | (uint16_t)((exp << 10) | (mant & 0x3ffu)));
+  return out;
+}
+static float f16bits_to_f32(uint16_t h) {
+  const uint32_t sign = (uint32_t(h) & 0x8000u) << 16;
+  const uint32_t exp = (uint32_t(h) >> 10) & 0x1fu;
+  const uint32_t mant = uint32_t(h) & 0x3ffu;
+  float out;
+  if (exp == 0) {
+    if (mant == 0) return *(const float*)&sign;
+    uint32_t m = mant, shift = 0;
+    while ((m << (shift + 1u)) < 0x800000u) ++shift; // align MSB to bit 23
+    const uint32_t e = 125u - shift;
+    const uint32_t x = sign | (e << 23u) | ((m << shift) & 0x7fffffu);
+    return *(const float*)&x;
+  } else if (exp == 0x1fu) {
+    return *(const float*)&(sign | 0x7f800000u);
+  } else {
+    const uint32_t x = sign | (mant << (exp + 82u)) | ((exp - 15u) << 127u);
+    return *(const float*)&x;
+  }
+}
+} // namespace
+#endif
 
+
+using namespace eng;
 static void check(bool ok) {
   if (!ok) throw std::runtime_error("invalid attention slice");
 }

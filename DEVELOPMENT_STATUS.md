@@ -588,8 +588,8 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   conv (`conv*`), SSM/recurrent (`ssm.*`), and token-embedding (`token_embd.weight`) — are
   **not** mapped by this module (out of scope: not expert projections). Their mapping status is
   documented here; no code added for them, per the bounded assignment.
-- **Git:** branch `windows-port`, HEAD `<new-commit>`, ahead of `origin/windows-port` by
-  `<N>` commit(s). Committed **only** the assignment changes (`src/ornith_tensor_mapping.{hpp,cpp}`,
+- **Git:** branch `windows-port`, HEAD `2ee165e`, ahead of `origin/windows-port` by
+  `4` commit(s). Committed **only** the assignment changes (`src/ornith_tensor_mapping.{hpp,cpp}`,
   `tests/ornith_tensor_mapping_test.cpp`, `DEVELOPMENT_STATUS.md`); all untracked diagnostic scratch
   (`diag_*`, `probe*`, `.status\`, `tests/qwen36_fa_slice.cpp`, build artifacts) left uncommitted.
 
