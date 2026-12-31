@@ -1,0 +1,189 @@
+#version 460
+// Phase 3B.4D.1B - deliberately-simple correctness-first Flash Attention for
+// Kruse Ornith (qwen35moe) GQA. This kernel replaces the optimized
+// attn_fa.comp cooperative-matrix / subgroup design with a plain workgroup
+// online-softmax attention that fits under the AMD Radeon 780M compute shared
+// memory limit (32,768 B). Correctness first; performance optimization later.
+//
+// Reuses the existing attention shader's contracts exactly:
+//   - buffer binding  : qh / kcache / vcache / gate / out_ (64-bit device addrs)
+//   - push constant   : P { qh, kcache, vcache, gate, out_, nh, nkv, pos0,
+//                       capacity, T, gateStride, part, kbPer, pad_ }
+//   - KV indexing     : kvKB = kcache + kvh * capacity * KVROW  (per key head)
+//   - FP16 packing    : qh / out_ are FP16 (2 B/element), element idx
+//                       (t*nh + h)*256 + dim
+//   - output layout   : (t*nh + h)*256 + dim, FP32 or FP16 clamp to [-65504,65504]
+//   - gating contract : o / (1 + exp(-g)), gate FP32, gateStride, zero gate = 0.5
+//
+// Architecture (no subgroup ops, no cooperative matrix, no large KV LDS):
+//   - local_size_x = 128; one workgroup per query token (gl_WorkGroupID.x) and
+//     query head (gl_WorkGroupID.y); dispatch (query_count, query_heads, 1).
+//   - Each invocation owns two output head dims (tid*2, tid*2+1) throughout.
+//   - GQA: kvh = query_head / (nh / nkv).
+//   - For every valid causal key: per-invocation Q dot K partial over its two
+//     dims, stored in shared float[128]; an ordinary workgroup tree reduction
+//     (barrier) yields the full dot product; online softmax updates the two
+//     value accumulators that each invocation owns. Value accumulators are never
+//     reduced across output dims.
+//
+// Shared memory: 128 * 4 B = 512 B (reduction partials) + ~8 shared scalars.
+// Reported actual shared memory is confirmed via spirv-after / glslc output.
+
+#include "common.glsl"
+
+layout(constant_id = 1) const uint KVFMT = 0; // 0 = FP16, 1 = Q8, 2 = Q4
+const uint KVROW = KVFMT == 1u ? KVQ8_ROW : KVFMT == 2u ? KVQ4_ROW : 512u;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t qh, kcache, vcache, gate, out_;
+  uint nh, nkv, pos0, capacity, T, gateStride;
+  uint64_t part;
+  uint kbPer, pad_;
+} p;
+
+// local_size_x = 128; subject to verified device limits (780M: 256 threads,
+// 32,768 B shared). No subgroup-width assumptions.
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint OUT_FP16 = 0;
+
+// Partial Q dot K dot products, one per invocation (128). Ordinary workgroup
+// tree reduction reduces these across invocations to a single scalar.
+shared float Ps[128u];
+
+// Workgroup online-softmax scalars are broadcast implicitly: every invocation
+// reduces the full dot product, so all threads in the workgroup compute the
+// identical score, alpha, beta and 1/denom. Each thread keeps its own copy.
+
+// Q dot K partial for this invocation's two output dims (k = current key).
+float qk;
+// Online softmax state (per invocation, its two owned output dims).
+float m;     // running max score
+float acc0;  // value accumulator for d0
+float acc1;  // value accumulator for d1
+float ldenom; // running denominator
+
+// Read one output element from the packed buffer at (t, h, dd).
+float q_at(uint dd, uint t, uint h, uint tid) {
+  return float(F16(p.qh + ((uint64_t(t) * p.nh + h) * 256u + dd) * 2u).v[0]);
+}
+
+// Load KV dimension dd at key row k (FP16 cache element = 2 B).
+float k_at(uint k, uint dd, uint t, uint h) {
+  uint kvh = h / (p.nh / p.nkv);
+  return float(F16(p.kcache + (uint64_t(kvh) * p.capacity + k) * KVROW + dd * 2u).v[0]);
+}
+float v_at(uint k, uint dd, uint t, uint h) {
+  uint kvh = h / (p.nh / p.nkv);
+  return float(F16(p.vcache + (uint64_t(kvh) * p.capacity + k) * KVROW + dd * 2u).v[0]);
+}
+
+// Gate value at (t, h, dd); gate is FP32, gateStride layout.
+float gate_val(uint dd, uint t, uint h) {
+  uint64_t gBase = (uint64_t(t) * p.gateStride + h * 256u + dd) * 4u;
+  return uintBitsToFloat(U32(p.gate + gBase).v[0]);
+}
+
+// Tree-reduce Ps[128] to Ps[0] with correctly-placed workgroup barriers.
+// Full butterfly reduction over 128 invocations requires every stage
+// 64,32,16,8,4,2,1 (s > 0u): the final s=1 stage combines the two halves
+// (Ps[0] and Ps[1]) that earlier stages never merge.
+void reduce() {
+  const uint tid = gl_LocalInvocationID.x;
+  for (uint s = 64u; s > 0u; s >>= 1) {
+    barrier();
+    if (tid < s) {
+      Ps[tid] += Ps[tid + s];
+    }
+  }
+  barrier();
+}
+
+void main() {
+  const uint tid   = gl_LocalInvocationID.x;   // 0..127
+  const uint t     = gl_WorkGroupID.x;         // query token
+  const uint h     = gl_WorkGroupID.y;         // query head (0..15)
+  const uint kvh   = h / (p.nh / p.nkv);       // GQA: query head -> key head
+
+  const uint d0 = tid * 2u;                    // first owned output dim
+  const uint d1 = d0 + 1u;                     // second owned output dim
+
+  // (1/sqrt(256)) * log2(e), evaluated in the exp2 domain. exp2(score) ==
+  // exp(dot/sqrt(256)); natural exp() with this scale would be inconsistent.
+  const float scale = (1.0 / 16.0) * 1.4426950408889634;
+
+  // Online-softmax state.
+  float inv = 0.0;   // 1.0 / final denominator (survives past the loop)
+  float dot = 0.0;   // reduced dot product for the current key
+  float score = 0.0; // dot * scale for the current key
+  m = -1e30;
+  acc0 = 0.0;
+  acc1 = 0.0;
+  ldenom = 0.0;
+
+  // Every valid causal key: k <= t (inclusive self-attention).
+  uint kMax = t;
+
+  for (uint k = 0u; k <= kMax; ++k) {
+    // 1) Per-invocation Q dot K partial over the two assigned head dims.
+    float q0 = q_at(d0, t, h, tid);
+    float q1 = q_at(d1, t, h, tid);
+    float k0 = k_at(k, d0, t, h);
+    float k1 = k_at(k, d1, t, h);
+    qk = q0 * k0 + q1 * k1;
+
+    // Store partial; tree-reduce across invocations to the full dot product.
+    Ps[tid] = qk;
+    reduce();
+    dot = Ps[0];
+
+    // 2) Attention score.
+    score = dot * scale;
+
+    // 3) Online softmax update (broadcast alpha/beta through shared memory).
+    float new_max;
+    float alpha;
+    float beta;
+    if (ldenom == 0.0) {
+      // First valid key: initialize state, no NaN.
+      new_max = score;
+      alpha = 1.0;
+      beta = 1.0;
+    } else {
+      new_max = max(m, score);
+      alpha = exp2(m - new_max);
+      beta = exp2(score - new_max);
+    }
+    ldenom = alpha * ldenom + beta;
+    m = new_max;
+    inv = 1.0 / ldenom;
+
+    // 4) Update the two value accumulators this invocation owns.
+    acc0 = alpha * acc0 + beta * v_at(k, d0, t, h);
+    acc1 = alpha * acc1 + beta * v_at(k, d1, t, h);
+  }
+
+  // Normalize by the denominator.
+  float o0 = acc0 * inv;
+  float o1 = acc1 * inv;
+
+  // Apply the output gating contract: o / (1 + exp(-g)). Zero gate -> 0.5.
+  float g0 = gate_val(d0, t, h);
+  float g1 = gate_val(d1, t, h);
+  o0 /= (1.0 + exp(-g0));
+  o1 /= (1.0 + exp(-g1));
+
+  // Write results using the existing output storage format.
+  // Each invocation writes exactly its two owned elements (d0, d1) at
+  // ((t*nh + h)*256 + d0)*2 .. +1, with no overlap to neighbouring tids.
+  if (OUT_FP16 != 0u) {
+    // FP16: clamp to [-65504, 65504], then pack the two owned elements into
+    // one 4-byte store (low half = d0, high half = d1).
+    o0 = clamp(o0, -65504.0, 65504.0);
+    o1 = clamp(o1, -65504.0, 65504.0);
+    U32(p.out_ + ((uint64_t(t) * p.nh + h) * 256u + d0) * 2u).v[0] =
+        packHalf2x16(vec2(o0, o1));
+  } else {
+    F32(p.out_ + ((uint64_t(t) * p.nh + h) * 256u + d0) * 4u).v[0] = o0;
+    F32(p.out_ + ((uint64_t(t) * p.nh + h) * 256u + d1) * 4u).v[0] = o1;
+  }
+}

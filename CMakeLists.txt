@@ -198,6 +198,17 @@ target_include_directories(gpu_compute_smoke_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 if(MSVC)
   target_compile_options(gpu_compute_smoke_test PRIVATE /W3)
 endif()
+# ornith_fa_lowmem_test: standalone numerical test for the simple Flash-Attention
+# kernel src/shaders/attn_fa_lowmem.comp (Phase 3B.4D.1B). Test + vk.cpp, links
+# -lvulkan. Runs the compiled SPIR-V pipeline on the genuine AMD Radeon 780M and
+# compares its output against an independent CPU two-pass-softmax reference with
+# the SAME FP16 input rounding; exit 0 on exact (<=1 FP16 ULP) match.
+add_executable(ornith_fa_lowmem_test tests/ornith_fa_lowmem_test.cpp src/vk.cpp)
+target_link_libraries(ornith_fa_lowmem_test PRIVATE Vulkan::Vulkan)
+target_include_directories(ornith_fa_lowmem_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(ornith_fa_lowmem_test PRIVATE /W3)
+endif()
 # gpu_shi3_smoke_test: native Windows Vulkan SHI3-G8 mat-vec smoke test (Phase 3B.3B.2).
 # test + vk.cpp, links -lvulkan. Decodes genuine SHI3-G8 packed weights on the
 # AMD Radeon 780M via a compiled SPIR-V pipeline (shi3_g8.comp) and verifies the

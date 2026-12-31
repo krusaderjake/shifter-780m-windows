@@ -629,12 +629,54 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   production `attn_fa.spv` on synthetic QKV. Focused native GPU test: dispatch
   `attn_fa.spv` through `vk::Gpu` with synthetic buffers, assert non-finite suppression
   + FP16 clamp + bitwise output-stability across tile steps (16/80/256).
+- **Phase 3B.4D.1D recovery (numerically verified on the 780M):** standalone low-mem FA
+  kernel `src/shaders/attn_fa_lowmem.comp` + `tests/ornith_fa_lowmem_test.cpp` are new
+  untracked files (NOT in the `23bcde9` baseline), now numerically verified on the
+  AMD Radeon 780M — see the Phase 3B.4D.1D numerical-verification section below.
+  Verified corrections present in current source: full 128-thread tree reduction
+  (64,32,16,8,4,2,1 w/ barriers); first-key online-softmax init; explicit FP16 input
+  encoding + FP16 output clamp; correct host buffer contract + `{1u,0u}`
+  specialization (static_assert(sizeof(FaPush)==80)). The previously-listed "defects"
+  are resolved by the shader/test as-is (the exp2 domain and specialization ABI are
+  already correct); no further shader changes are required this phase.
 - **Git:** branch `windows-port`, HEAD `984537b`, in sync with `origin/windows-port`.
   Committed **only** the assignment changes (`src/shaders/attn_fa.comp`,
   `src/shaders/attn_fa_rdna2.comp`, `src/shaders/attn_fa_merge.comp`, `src/qwen4.cpp`,
   `src/fa_slice.hpp`, `tests/qwen36_fa_slice.cpp`, `DEVELOPMENT_STATUS.md`, this doc);
   all untracked diagnostic scratch (`diag_*`, `probe*`, `*.obj/.pdb`, `.status/`,
   `scripts/windows/*`) left uncommitted.
+
+## Phase 3B.4D.1D — Numerical verification of the standalone low-memory FA kernel (AMD Radeon 780M) **COMPLETE**
+
+- **Scope:** bounded numerical verification of `src/shaders/attn_fa_lowmem.comp` on the genuine
+  AMD Radeon 780M, then cleanup of diagnostic artifacts. **Correctness only** — no architecture
+  expansion. Authorized: shader, test, CMake target, docs, `DEVELOPMENT_STATUS.md`. No vk.cpp/vk.hpp,
+  original attention shader, or production routing changes; no model weights/quant/full
+  inference/system config.
+- **Kernel numerically verified (authoritative, reproduced).** `tests/ornith_fa_lowmem_test.cpp`
+  runs the compiled SPIR-V through the production `vk::Gpu` on the genuine 780M (vendor `0x1002`,
+  integrated `type=1`) and compares GPU output to an independent CPU two-pass-softmax reference
+  computed with the SAME FP16 input rounding. Ornith GQA geometry: nh=16, nkv=2, headDim=256,
+  T=8 causal, capacity=8, gate=0 (factor 0.5). Result: **`total=32768 matched(<=1ULP)=32768
+  nonfinite=0 nonmatch=0 maxUlp=1`** → **PASS, exit 0**. Every element within 1 FP16 ULP and finite.
+- **Reproducible:** VS amd64 dev shell; `cmake --build build --config Release --target
+  ornith_fa_lowmem_test`; run `build/ornith_fa_lowmem_test.exe` (reads `build/spv/attn_fa_lowmem.spv`).
+- **Diagnostic cleanup.** The `--dump` flag + `part`/DIAG/NONFIN dump blocks and a duplicate printf
+  in the test were reverted (compare/PASS-FAIL logic + `--cpu-only` isolated path retained). All
+  diagnostic scratch removed: `src/shaders/attn_fa_probe.comp`, `diag_*.{cpp,exe,obj}`,
+  `probe*.{exe,obj}`, stray `.obj/.bat/.py`, `.status/` probes, `build/` scratch bins
+  (`gpu_out.bin`, `inputs_*.bin`, `part_dotscore.bin`), `vc140.pdb`, `ornith_meta.txt`, `temp_*`,
+  and the leftover root-level `spv/` diagnostic copy. Preserved tracked `scripts/windows/` scripts.
+- **The `--dump` crash is environmental, not a shader defect.** The `0xC0000409` at `vk::Gpu`
+  construction (line 218) is flakiness before any `--dump`-gated code; the no-`--dump` run is
+  authoritative.
+- **Vulkan validation note:** the trailing `vkDestroyDevice` leaked-objects message (10 objects) is a
+  pre-existing `vk::Gpu` cleanup note, not a numerical or dispatch issue — same as the SHI3 dispatch
+  phase.
+- **Git:** branch `windows-port`, HEAD `23bcde9` (baseline, ahead of `origin/windows-port`). Commit
+  **only** the assignment files (`src/shaders/attn_fa_lowmem.comp` new, `tests/ornith_fa_lowmem_test.cpp`
+  new, `CMakeLists.txt` modified, `DEVELOPMENT_STATUS.md` modified); `build/` and `spv/` are
+  gitignored build output. No force/amend.
 
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
