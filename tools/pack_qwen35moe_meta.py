@@ -116,44 +116,44 @@ def write_dummy(path):
 
 
 def write_meta(path):
-    """qwen35moe.* metadata-only fixture (general.architecture set, zero tensors)."""
-    layers = 41
+    """qwen35moe.* metadata-only fixture matching the ACTUAL Ornith tensor keys.
+
+    Reads the real keys (not the qwen4exp-style aliases): block_count,
+    embedding_length, attention.{head_count,head_count_kv,key_length},
+    expert_count, expert_used_count, expert_{feed_forward,shared_feed_forward}_length,
+    attention.layer_norm_rms_epsilon, rope.{dimension_count,freq_base}, ssm.*,
+    and full_attention_interval (the full/linear schedule). No tensors.
+    """
     f = open(path, "wb")
     entries = []       # (key, kind, value)
     def kv(key, kind, value):
         entries.append((key, kind, value))
     kv("general.architecture", STR, "qwen35moe")
     kv("general.alignment", U32, 32)
-    kv("qwen35moe.hidden_length", U32, 2048)
-    kv("qwen35moe.num_hidden_layers", U32, layers)
-    kv("qwen35moe.num_attention_heads", U32, 16)
-    kv("qwen35moe.num_key_value_heads", U32, 2)
-    kv("qwen35moe.head_dim", U32, 64)
-    kv("qwen35moe.vocab_size", U32, 64000)
-    kv("qwen35moe.num_experts", U32, 256)
-    kv("qwen35moe.num_experts_per_tok", U32, 8)
-    kv("qwen35moe.moe_intermediate_size", U32, 4096)
-    kv("qwen35moe.shared_expert_intermediate_size", U32, 4096)
-    kv("qwen35moe.sconv_kernel_size", U32, 4)
-    kv("qwen35moe.sliding_window_size", U32, 512)
-    kv("qwen35moe.rms_norm_eps", F32, 1e-5)
-    # layer_types: array of strings (GGUF type 9, sub type 8).
-    lt = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(layers)]
-    arr = b""
-    for s in lt:                       # each string prefixed by its own u64 length
-        b = s.encode("utf-8")
-        arr += struct.pack("<Q", len(b)) + b
-    kv("qwen35moe.layer_types", ARR, (STR, len(lt), arr))
-    # recurrent_layers fallback: array of uint32 (GGUF type 9, sub type 4).
-    rec = struct.pack("<%dI" % layers, *[0 if (i + 1) % 4 != 0 else 1 for i in range(layers)])
-    kv("qwen35moe.attention.recurrent_layers", ARR, (U32, layers, rec))
+    kv("qwen35moe.block_count", U32, 41)
+    kv("qwen35moe.nextn_predict_layers", U32, 1)
+    kv("qwen35moe.embedding_length", U32, 2048)
+    kv("qwen35moe.attention.head_count", U32, 16)
+    kv("qwen35moe.attention.head_count_kv", U32, 2)
+    kv("qwen35moe.attention.key_length", U32, 256)
+    kv("qwen35moe.expert_count", U32, 256)
+    kv("qwen35moe.expert_used_count", U32, 8)
+    kv("qwen35moe.expert_feed_forward_length", U32, 512)
+    kv("qwen35moe.expert_shared_feed_forward_length", U32, 512)
+    kv("qwen35moe.attention.layer_norm_rms_epsilon", F32, 1e-5)
     kv("qwen35moe.rope.dimension_count", U32, 64)
     kv("qwen35moe.rope.freq_base", F64, 1e7)
+    kv("qwen35moe.ssm.group_count", U32, 16)
+    kv("qwen35moe.ssm.time_step_rank", U32, 32)
+    kv("qwen35moe.ssm.state_size", U32, 128)
+    kv("qwen35moe.ssm.inner_size", U32, 4096)
+    kv("qwen35moe.ssm.conv_kernel", U32, 4)
+    kv("qwen35moe.full_attention_interval", U32, 4)
     put_header(f, 0, len(entries))
     for key, kind, value in entries:
         put_kv(f, key, kind, value)
     f.close()
-    print("wrote %s: qwen35moe.* metadata fixture, general.architecture set, zero tensors" % path,
+    print("wrote %s: qwen35moe.* metadata fixture (actual tensor keys), general.architecture set, zero tensors" % path,
           file=sys.stderr)
 
 

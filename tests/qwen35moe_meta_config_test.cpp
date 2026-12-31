@@ -8,7 +8,7 @@
 //   * Case 1: construct a Checkpoint from a dummy Shifter GGUF (schema/profile/
 //     model_map, NO general.architecture -> constructor takes the parse_header path
 //     and does NOT auto-load a model), then load_gguf_kv(meta) +
-//     config_from_gguf(64000) and assert every native Config field.
+//     config_from_gguf(248320) and assert every native Config field.
 //   * Case 2: the same construction + a bad-arch fixture -> config_from_gguf must
 //     reject the unsupported architecture (nonzero exit / throw).
 //
@@ -66,37 +66,37 @@ int main(int argc, char **argv) {
 
   // Case 1: build the native Config from the qwen35moe.* metadata.
   try {
-    std::puts("  Case 1 - load_gguf_kv + config_from_gguf(64000):");
+    std::puts("  Case 1 - load_gguf_kv + config_from_gguf(248320):");
     Checkpoint ck(dummy);                       // dummy -> parse_header path, no model load
     ck.load_gguf_kv(meta);                      // metadata-only KV walk, no tensor reads
-    ck.config_from_gguf(64000);                 // dispatch -> config_from_qwen35moe
+    ck.config_from_gguf(248320);                 // dispatch -> config_from_qwen35moe
     const Config &k = ck.config();
 
     size_t nFull = std::count(k.fullAttention.begin(), k.fullAttention.end(), true);
     std::printf("    modelType=%s layers=%u hidden=%u heads=%u/%u headDim=%u vocab=%u "
-                "experts=%u top-%u ff=%u/%u conv=%u swa=%u rope=%u theta=%.0f eps=%.3g "
+                "experts=%u top-%u ff=%u/%u conv=%u rope=%u theta=%.0f eps=%.3g "
                 "fullAttn=%llu/%llu\n",
                 k.modelType.c_str(), k.layers, k.hidden, k.heads, k.kvHeads, k.headDim, k.vocab, k.experts,
-                k.topK, k.expertFf, k.sharedFf, k.convKernel, k.swaWindow, k.rotaryDim, double(k.ropeTheta),
+                k.topK, k.expertFf, k.sharedFf, k.convKernel, k.rotaryDim, double(k.ropeTheta),
                 double(k.eps), (unsigned long long)nFull, (unsigned long long)k.fullAttention.size());
 
     expectStr("modelType", k.modelType, std::string("qwen35_moe_text"));
-    expect("layers", k.layers, (uint32_t)41);
+    expect("layers", k.layers, (uint32_t)40);
     expect("hidden", k.hidden, (uint32_t)2048);
     expect("heads", k.heads, (uint32_t)16);
     expect("kvHeads", k.kvHeads, (uint32_t)2);
-    expect("headDim", k.headDim, (uint32_t)64);
-    expect("vocab", k.vocab, (uint32_t)64000);
+    expect("headDim", k.headDim, (uint32_t)256);
+    expect("vocab", k.vocab, (uint32_t)248320);
     expect("experts", k.experts, (uint32_t)256);
     expect("topK", k.topK, (uint32_t)8);
-    expect("expertFf", k.expertFf, (uint32_t)4096);
-    expect("sharedFf", k.sharedFf, (uint32_t)4096);
+    expect("expertFf", k.expertFf, (uint32_t)512);
+    expect("sharedFf", k.sharedFf, (uint32_t)512);
     expect("convKernel", k.convKernel, (uint32_t)4);
-    expect("swaWindow", k.swaWindow, (uint32_t)512);
+
     expect("rotaryDim", k.rotaryDim, (uint32_t)64);
     check("ropeTheta ~1e7", std::abs(double(k.ropeTheta) - 1e7) < 1.0);
     check("eps ~1e-5 (f32)", std::abs(double(k.eps) - 1e-5) < 1e-5);
-    expect("fullAttention.size", k.fullAttention.size(), (size_t)41);
+    expect("fullAttention.size", k.fullAttention.size(), (size_t)40);
     expect("fullAttention true count", nFull, (size_t)10);             // interval-4: layers 3,7,...,39
     check("fullAttention[0] linear", k.fullAttention[0] == false);
     check("fullAttention[3] full", k.fullAttention[3] == true);
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
     bool threw = false;
     std::string err;
     try {
-      ck.config_from_gguf(64000);
+      ck.config_from_gguf(248320);
     } catch (const std::exception &e) {
       threw = true;
       err = e.what();

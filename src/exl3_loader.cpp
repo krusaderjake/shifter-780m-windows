@@ -2129,55 +2129,45 @@ void Checkpoint::config_from_qwen35moe(uint32_t vocab) {
   auto u = [&](const std::string &key) { return uint32_t(get(key)[0]); };
   Config &k = config_;
   k.modelType = "qwen35_moe_text";
-  k.layers = u("num_hidden_layers");
-  k.hidden = u("hidden_length");
-  k.heads = u("num_attention_heads");
-  k.kvHeads = u("num_key_value_heads");
-  k.headDim = u("head_dim");
-  k.vocab = u("vocab_size");
-  k.experts = u("num_experts");
-  k.topK = u("num_experts_per_tok");
-  k.expertFf = u("moe_intermediate_size");
-  k.sharedFf = u("shared_expert_intermediate_size");
-  k.convKernel = u("sconv_kernel_size");
-  k.swaWindow = u("sliding_window_size");
-  k.eps = float(get("rms_norm_eps")[0]);
-  // rotary: head_dim is the default; a rope.dimension_count key (if present) wins.
-  k.rotaryDim = u("head_dim");
-  if (ggufKv_.count("qwen35moe.rope.dimension_count")) k.rotaryDim = u("rope.dimension_count");
-  if (ggufKv_.count("qwen35moe.rope.freq_base")) k.ropeTheta = float(get("rope.freq_base")[0]);
-  // Layer-type -> per-layer full attention. Prefer the string layer_types (canonical,
-  // matches the EXL3 parse_map path); fall back to the numeric recurrent_layers.
+  // Layers: block_count minus the MTP prediction layers (nextn).
+  const uint32_t nextn = ggufKv_.count("qwen35moe.nextn_predict_layers") ? u("nextn_predict_layers") : 0u;
+  k.layers = u("block_count") - nextn;
+  k.hidden = u("embedding_length");
+  k.heads = u("attention.head_count");
+  k.kvHeads = u("attention.head_count_kv");
+  k.headDim = u("attention.key_length");
+  k.experts = u("expert_count");
+  k.topK = u("expert_used_count");
+  k.expertFf = u("expert_feed_forward_length");
+  k.sharedFf = u("expert_shared_feed_forward_length");
+  k.eps = float(get("attention.layer_norm_rms_epsilon")[0]);
+  // rotary: head_dim is distinct from the rotary dim; rope.dimension_count wins.
+  k.rotaryDim = u("rope.dimension_count");
+  k.ropeTheta = float(get("rope.freq_base")[0]);
+  // Linear-attention (GDN) geometry from the ssm.* keys, mirroring qwen4exp.
+  k.linKeyHeads = u("ssm.group_count");
+  k.linValueHeads = u("ssm.time_step_rank");
+  k.linKeyDim = u("ssm.state_size");
+  k.linValueDim = u("ssm.inner_size") / k.linValueHeads;
+  k.convKernel = u("ssm.conv_kernel");
+  // Full-attention schedule: qwen35moe carries full_attention_interval (not the
+  // qwen4 layer_types / recurrent_layers arrays). Interval N -> layer indices
+  // N-1, 2N-1, 3N-1, ... are full attention; the rest are linear-attention (GDN).
   k.fullAttention.clear();
-  const char *layerKey = "qwen35moe.layer_types";
-  if (ggufKvStr_.count(layerKey)) {
-    const std::string &joined = ggufKvStr_.at(layerKey);
-    std::vector<std::string> parts;
-    std::size_t pos = 0;
-    while (pos <= joined.size()) {
-      std::size_t eol = joined.find('\n', pos);
-      if (eol == std::string::npos) eol = joined.size();
-      if (pos < eol) parts.push_back(joined.substr(pos, eol - pos));
-      if (eol == joined.size()) break;
-      pos = eol + 1;
-    }
-    if (parts.size() >= k.layers) {
-      for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(parts[L] == "full_attention");
-    }
-  }
-  if (k.fullAttention.size() < k.layers) {
-    const auto &rec = get("attention.recurrent_layers");
-    if (rec.size() < k.layers) throw Error("GGUF qwen35moe.attention.recurrent_layers is too short");
-    k.fullAttention.clear();
-    for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(rec[L] == 0.0);
+  const uint32_t interval = ggufKv_.count("qwen35moe.full_attention_interval")
+                                ? u("full_attention_interval") : 0u;
+  if (interval > 0) {
+    const uint32_t last = interval - 1;
+    for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(L % interval == last);
   }
   k.vocab = vocab;
   std::fprintf(stderr,
-               "gguf: config from the GGUF (qwen35moe): %u layers (zu full attn) hidden %u, heads %u/%u x %u, "
-               "experts %u top-%u ff %u/%u, conv %u swa %u, rope %u theta %.0f, eps %g, vocab %u\n",
+               "gguf: config from the GGUF (qwen35moe): %u layers (%zu full attn) hidden %u, "
+               "heads %u/%u x %u, experts %u top-%u ff %u/%u, gdn %u/%u x %u/%u conv %u, "
+               "rope %u theta %.0f, eps %g, vocab %u\n",
                k.layers, size_t(std::count(k.fullAttention.begin(), k.fullAttention.end(), true)), k.hidden,
-               k.heads, k.kvHeads, k.headDim, k.experts, k.topK, k.expertFf, k.sharedFf, k.convKernel, k.swaWindow,
-               k.rotaryDim, double(k.ropeTheta), double(k.eps), k.vocab);
+               k.heads, k.kvHeads, k.headDim, k.experts, k.topK, k.expertFf, k.sharedFf, k.linKeyHeads,
+               k.linValueHeads, k.linValueDim, k.convKernel, k.rotaryDim, double(k.ropeTheta), double(k.eps), k.vocab);
 }
 
 void Checkpoint::config_from_qwen4exp(uint32_t vocab) {
