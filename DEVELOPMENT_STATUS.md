@@ -328,6 +328,40 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
    (> 0.99); determinism **PASS**. Reproducible fixture saved: `fixtures\ornith_shi3_g8_fixture.json`.
 - **M6 (checkpoint):** this section; git commit + normal push to `origin/windows-port` below.
 
+## Phase 3B.3B.1A — Self-Contained GPU Numerical Verification Fixture **COMPLETE**
+
+- **Scope:** replace the committed real-model-derived fixture with a self-contained **synthetic**
+  GPU-verification fixture. CPU-only; the ~39 GiB Ornith bf16 shard is never loaded or committed;
+  the committed fixture is generated from one deterministic bf16 matrix of the same shape/codec
+  as the real `blk.0.ffn_down_exps.weight` expert slice.
+- **M2 (relative-vs-absolute GGUF offset, regression fixture) — PASS:** the corrected absolute
+  offset in `scripts\windows\ornith_shi3_extract.py` is `t_off = data_start + off`
+  (`10969632 + 1084629760 = 1095599392`), dropping the old `t_off = off` absolute-offset
+  assumption. The synthetic committed fixture `fixtures\gpu_shi3_g8_verification.json` documents
+  the real tensor name/shard/offset and carries **synthetic** packed bytes, so it exercises the
+  corrected `data_start + off` semantics without committing real-model bytes.
+- **M3 (bounded metadata budget) — PASS:** `gguf_metadata_bytes` now mirrors `parse_gguf.read_val`
+  exactly (scalar-table byte widths + `[elem_type u32][count u64]` array order + string-array walk);
+  the pre-parse + post-parse rechecks agree at **10,942,797** bytes, within the 64 MiB (67,108,864)
+  budget.
+- **M5 (GPU-verification fixture) — PASS:** `fixtures\gpu_shi3_g8_verification.json` is
+  self-contained and schema-complete: `tensor`, `shard_id`, `offset`, `ggml_type`, `dims`,
+  `bits_read`, `descriptor` (`shi3-g8-a3s0-d0-s-raw-v1`), `transform` (rotation/none, bits 3,
+  group 8, density 3.5), `packed_bytes` (base64, 1792 bytes), `scale` (scale_out row scales),
+  `scale_in`, `segments`, `ref_dequant`, `input_vec`, `cpu_matvec`, and a `check` block. The
+  generator `scripts\windows\gpu_shi3_verify_fixture.py` produces it deterministically (seed
+  `0x5ED7A1C3`). Verified self-consistency: `packed_bytes == quantize(w).data`, `ref_dequant ==
+  w.dequantize()`, and `ref_dequant @ input_vec == cpu_matvec` (maxdiff 0.0), with 3.5 bits/weight.
+- **M5 (gitignore split) — PASS:** `fixtures\ornith_shi3_g8_fixture.json` (the real-model-derived
+  sample) added to `.gitignore` and `git rm --cached`'d so it is no longer committed going forward
+  (still reachable via commit `28b1be7`). The committed GPU-verification fixture is the synthetic
+  `fixtures\gpu_shi3_g8_verification.json`.
+- **M6 (checkpoint):** commit only the relevant changes (`.gitignore`, the synthetic generator
+  + fixture, the corrected extractor `scripts\windows\ornith_shi3_extract.py` M2/M3 fixes, and
+  this status entry); leave the deferred `tests\qwen36_fa_slice.cpp` modification, the untracked
+  `scripts\windows\_gguf_inspect.py`, and the `.obj/.pdb` build artifacts **uncommitted**; normal
+  push to `origin/windows-port`; verify sync.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
