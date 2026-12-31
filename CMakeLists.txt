@@ -179,6 +179,16 @@ target_include_directories(gpu_compute_smoke_test PRIVATE ${CMAKE_SOURCE_DIR}/sr
 if(MSVC)
   target_compile_options(gpu_compute_smoke_test PRIVATE /W3)
 endif()
+# gpu_shi3_smoke_test: native Windows Vulkan SHI3-G8 mat-vec smoke test (Phase 3B.3B.2).
+# test + vk.cpp, links -lvulkan. Decodes genuine SHI3-G8 packed weights on the
+# AMD Radeon 780M via a compiled SPIR-V pipeline (shi3_g8.comp) and verifies the
+# GPU mat-vec against the fixture's cpu_matvec reference.
+add_executable(gpu_shi3_smoke_test tests/gpu_shi3_smoke_test.cpp src/vk.cpp)
+target_link_libraries(gpu_shi3_smoke_test PRIVATE Vulkan::Vulkan)
+target_include_directories(gpu_shi3_smoke_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(gpu_shi3_smoke_test PRIVATE /W3)
+endif()
 # vk_diag_report_test: pure C++ report + classification (no vulkan.h).
 # Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
 # (vk_diagnostic) is deferred to kruserver where the SDK exists.

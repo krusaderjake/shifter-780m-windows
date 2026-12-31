@@ -1,0 +1,61 @@
+#version 460
+// SHI3-G8 (8 x 512) mat-vec decode + dot product, verified against the genuine
+// upstream shifter-quant packing at commit f4753117. Each block holds 32 signed
+// 3-bit base codes (12 bytes, LSB-first little-endian) followed by 4 signed
+// 3-bit group corrections (2 bytes: bytes 12-13 of the 14-byte block). Operand
+// P = 8*q + r, with r shared per group of 8 columns. Dequant is
+// scale_out[row] * scale_in[col] * P with both scales as BF16 words; the output
+// row is the dot product of the dequantized row with the input vector. This is
+// an isolated smoke-test decoder, not an optimized production kernel.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One workgroup per matrix row; a 32-wide subgroup per row covers the 32-column
+// stride across all 16 (K/32) blocks, then a subgroup reduction sums the row.
+layout(local_size_x = 32) in;
+
+layout(push_constant, scalar) uniform P {
+  uint64_t w, scaleOut, scaleIn, inp, out_;
+  uint rows, blocks;
+} p;
+
+// Read one signed 3-bit code (two's complement, LSB-first) from a byte base.
+// Mirrors the upstream read_field / signed_field contract:
+//   bit   = index * 3
+//   byte  = base + bit // 8          (base is already a byte offset)
+//   shift = bit % 8
+int signed3(uint64_t base, uint index) {
+  uint bit   = index * 3u;
+  uint64_t bytei = base + (bit / 8u);
+  uint shift = bit % 8u;
+  uint v = uint(U8(bytei).v[0]);
+  if (shift + 3u > 8u) v |= uint(U8(bytei + 1u).v[0]) << 8u;
+  v = (v >> shift) & 7u;
+  return (v >= 4u) ? int(v - 8u) : int(v);
+}
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= p.rows) return;
+
+  uint l = gl_SubgroupInvocationID;   // column within a 32-col block (0..31)
+  uint bcount = p.blocks;              // K / 32  (16 for this descriptor)
+  float acc = 0.0f;
+
+  for (uint b = 0u; b < bcount; ++b) {
+    uint within = l;                   // col % 32  (base codes index by column)
+    uint col    = l + b * 32u;         // actual column across all 16 blocks
+    uint block  = (row * p.blocks + b) * 14u;  // row-major: 16 blocks per row
+
+    int q = signed3(p.w + block, within);             // base code at block offset
+    int r = signed3(p.w + block + 12u, within / 8u);  // shared group correction
+    int raw = 8 * q + r;                               // P = 8q + r
+    float w = float(raw) * bf16_at(p.scaleOut, row) * bf16_at(p.scaleIn, col);
+    acc += w * F32(p.inp).v[col];
+  }
+
+  acc = subgroupAdd(acc);
+  if (l == 0u) {
+    F32(p.out_ + uint64_t(row) * 4u).v[0] = acc;
+  }
+}
