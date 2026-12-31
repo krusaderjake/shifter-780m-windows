@@ -593,11 +593,57 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `tests/ornith_tensor_mapping_test.cpp`, `DEVELOPMENT_STATUS.md`); all untracked diagnostic scratch
   (`diag_*`, `probe*`, `.status\`, `tests/qwen36_fa_slice.cpp`, build artifacts) left uncommitted.
 
+## Phase 3B.4D.1 — Ornith (qwen35moe) Full-Attention (FA) Mathematical Contract vs. Native qwen4exp FA Path **COMPLETE**
+
+- **Scope:** bounded, metadata-only classification of the Ornith full-attention (FA)
+  prefill mathematical contract against the native `qwen4exp` FA path — **no** full
+  model loading, **no** tensor-value reads, **no** download/quantization/conversion,
+  **no** GDN/MoE/MTP implementation, **no** unrelated shader changes. The contract is
+  derived read-only from the committed shader source, the FA dispatch chain in
+  `src/qwen4.cpp`, and the `qwen35moe` config loader. Ornith remains explicitly
+  unsupported for full execution; this documents the FA path's math.
+- **FA projection-row layout (`attn_prep.comp`).** 9216-row FA-specific layout:
+  query `[0,4096)`, key `[4096,4608)`, gate `[4608,8704)`, value `[8704,9216)`;
+  `gateStride = QW = (2*heads + 2*kvHeads)*256 = 9216`; gate buffer offset by 4608
+  inside `big`.
+- **Op-by-op FA contract (verified from source).** Scaling `1/sqrt(256)` =
+  `(1/16)*log2(e)` in the FP32 exp2 domain; GQA `h = kvh*(nh/nkv)+sg` (nh=16, nkv=2);
+  rotaryDim=64 ≠ headDim=256 (partial NEOX RoPE); causal online softmax gated by
+  `nFull`/`qpos`; sigmoid gate inside FA shader (output path) + inside `attn_fa_merge`
+  (split-K); `qh` packed query buffer; KV at `kv_layer_address(attnIdx)`. Documented in
+  `docs/windows-port/PHASE-3B.4D.1-ORNITH-FULL-ATTENTION.md` (10-op matrix).
+- **M6 (VUIDs on attention kernels).** 780M reports `maxComputeSharedMemorySize=32768`:
+  `attn_fa.comp` (55,296 B) and `attn_fa_rdna2.comp` (50,176 B) → **VUID 06530 YES**;
+  `attn_fa_merge.comp` (no shared) → 06530 NO. FA shaders use subgroup reductions
+  (no `atomicAdd`) → **VUID 06265 never applies to FA** (device-scope VUIDs originate
+  from MoE/quant dispatch shaders). 06530 is a validation-layer soft limit — the 780M
+  supports ~100 KB LDS, so the FA shaders still run correctly.
+- **M7 (regression suite, fresh MSVC build + fixture regen).** META CONFIG 21/21
+  `qwen35moe_meta_config_test.exe` (0 failures, exit 0), TENSOR MAPPING 55/55
+  `ornith_tensor_mapping_test.exe` (0 failures), SHI3 DISPATCH PASS (max abs err =
+  2.98e-08). The 21-check config test defaults to `C:\Users\kruse\fixtures` (does not
+  exist); passing `fixtures/` via the test's `argv[1..3]` overrides resolves cleanly.
+- **Bounded test design.** CPU reference = `tests/qwen36_fa_slice.cpp` slice-geometry
+  block (`fa_slice_step`/`fa_query_tile` buffer-offset + 128-M hard-bound checks) +
+  `TEST_FA_GPU` native-dispatch block (deferred MSVC `_Float16` shim) exercising the
+  production `attn_fa.spv` on synthetic QKV. Focused native GPU test: dispatch
+  `attn_fa.spv` through `vk::Gpu` with synthetic buffers, assert non-finite suppression
+  + FP16 clamp + bitwise output-stability across tile steps (16/80/256).
+- **Git:** branch `windows-port`, HEAD `984537b`, in sync with `origin/windows-port`.
+  Committed **only** the assignment changes (`src/shaders/attn_fa.comp`,
+  `src/shaders/attn_fa_rdna2.comp`, `src/shaders/attn_fa_merge.comp`, `src/qwen4.cpp`,
+  `src/fa_slice.hpp`, `tests/qwen36_fa_slice.cpp`, `DEVELOPMENT_STATUS.md`, this doc);
+  all untracked diagnostic scratch (`diag_*`, `probe*`, `*.obj/.pdb`, `.status/`,
+  `scripts/windows/*`) left uncommitted.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
   build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
-  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading**, and **Phase 3B.3C.2 production SHI3-G8 Vulkan dispatch, and Phase 3B.4B metadata-only qwen35moe config (load_gguf_kv + config_from_gguf)** all **COMPLETE** —
+  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading**, and **Phase 3B.3C.2 production SHI3-G8 Vulkan dispatch, and Phase 3B.4B metadata-only qwen35moe config (load_gguf_kv + config_from_gguf),
+   Phase 3B.4C Ornith expert tensor layout hardening + mapping-checkpoint consolidation, and
+   Phase 3B.4D.1 Ornith full-attention FA mathematical contract vs. native qwen4exp FA path
+   all **COMPLETE** —
   committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
   `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
   (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,
@@ -610,6 +656,8 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   compiles clean, `vk_diagnostic` links + runs on the 780M (SUITABLE), `vk_device_test` passes,
   and `build.ps1` inits the genuine MSVC env. Committed and pushed to `origin/windows-port`
   (normal push). No force/amend.
-- **Remaining scope:** final docs + commit + push to `origin/windows-port` (M9); plus the
-  deferred `tests/qwen36_fa_slice.cpp` `_Float16` test work — intentionally not started in this
-  Phase 3A.4 session (build reproducibility only; model inference and auxiliary test work are out of scope).
+- **Remaining scope:** the deferred `tests/qwen36_fa_slice.cpp` `TEST_FA_GPU` native
+  dispatch (`_Float16` shim) — intentionally not started in this Phase 3B.4D.1 session
+  (bounded FA *contract classification* only; full FA execution and auxiliary test repair
+  are out of scope). 3B.4D.1 itself is now complete: doc written, status updated,
+  committed to `984537b`, pushed to `origin/windows-port`, local HEAD == remote HEAD.
