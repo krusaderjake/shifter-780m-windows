@@ -454,11 +454,35 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   and the `*.obj`/`*.pdb`/`_gguf_inspect.py` artifacts left uncommitted. Normal push to
   `origin/windows-port`; verify sync.
 
+## Phase 3B.3C.2 — Production SHI3-G8 Vulkan dispatch on the native AMD Radeon 780M **COMPLETE**
+
+- **Scope:** bounded — verified production-path SHI3-G8 numerical result on the genuine
+  AMD Radeon 780M (vendor `0x1002`, integrated `type=1`), with the SHI3-G8 model constructor
+  exercising the real `vk::Gpu` allocation → dispatch → readback path. The synthetic
+  SHI3-G8 checkpoint carries **zero GDN layers** (`gdnLayers == 0`); the guard contract
+  (`src/model.cpp` leaves `state_` a natural null buffer, guards all `state_`/`specState_`
+  ops on `gdnLayers > 0` / `state_.buffer`, no zero-byte allocations, preserves behavior for
+  models *with* GDN and speculative decoding when GDN state exists) holds without fabricating
+  a GDN buffer. Documented in `docs/windows-port/PHASE-3B.3C.2-PRODUCTION-DISPATCH.md`.
+- **M4 (dispatch → PASS, exit 0):** `build\shi3_g8_dispatch_test.exe` — **max abs error
+  2.98e-08** (≤ 1e-4), **exit 0**. M5 (recorded Vulkan validation noise, not fixed in shader),
+  M6 (engine + codec_test + gpu_shi3_smoke_test built, all PASS) per the phase doc.
+- **M7 (this session's assignment — diagnostics removed):** removed all `std::puts` C1–C4
+  markers, the `build\progress.log` write-throughs, and the `ZERO_SIZE_TENSOR` size probe from
+  `src/model.cpp` (byte-safe latin-1 removal via `.status\remove_diag.py`, then deleted as a
+  scratch artifact). Rebuild + dispatch test re-ran **≥2×** (both PASS, exit 0, max abs error
+  2.98e-08) confirming the cleanup is behavior-preserving; `Select-String` for the diagnostic
+  patterns returns **no matches**.
+- **Git:** branch `windows-port`, HEAD `4d7a275`, in sync with `origin/windows-port`. Commit
+  **only** the assignment files (`src/model.cpp` modified, this doc + this status entry); the
+  `.status\` artifacts and the `*.obj`/`*.pdb` build artifacts are left uncommitted. Normal
+  push to `origin/windows-port`; verify sync.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
   build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
-  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading** all **COMPLETE** —
+  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading**, and **Phase 3B.3C.2 production SHI3-G8 Vulkan dispatch** all **COMPLETE** —
   committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
   `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
   (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,

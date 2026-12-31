@@ -39,6 +39,7 @@ struct MtpPrepPush { uint64_t emb, hid, embW, hidW, out; uint32_t H, swapOrder; 
 struct MtpArgmaxP1Push { uint64_t logits, wgVal, wgSum, wgIdx; uint32_t N, stride; };
 struct MtpArgmaxP2Push { uint64_t wgVal, wgSum, wgIdx, outPair; uint32_t numWg; };
 struct GemvI8BPush { uint64_t w, a8, scaleOut, out; uint32_t K, rows, a8Stride, outStride; };
+struct GemvShi3G8Push { uint64_t w, scaleOut, scaleIn, inp, out_; uint32_t rows, blocks; };
 struct GemvSqBPush { uint64_t w, a8, scaleOut, out, actExp, cntBuf, offBuf; uint32_t K, rowsPerExpert, a8Stride, outStride, T; };
 struct RecSPush { uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate; uint32_t qkHeads, vHeads, T, C, gateStride; float eps; };
 struct GroupSmallPush { uint64_t sel, cnt, off, tok, exp, pos, actExp, ind; uint32_t T, K, E, gxGu, gxDn; };
@@ -115,6 +116,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
     pipe_["shi4_" + std::to_string(lanes)] = mk("gemv_shi4", sizeof(GemvShi4Push), {lanes});
   pipe_["rmsnorm"] = mk("rmsnorm", sizeof(NormPush));
   pipe_["gemv_bf16"] = mk("gemv_bf16", sizeof(Bf16Push));
+  pipe_["shi3_g8"] = mk("shi3_g8", sizeof(GemvShi3G8Push));
+
   pipe_["gdn_conv"] = mk("gdn_conv", sizeof(ConvPush));
   pipe_["gdn_rec"] = mk("gdn_rec", sizeof(RecPush));
   pipe_["attn_prep"] = mk("attn_prep", sizeof(PrepPush));
@@ -216,9 +219,15 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   mtpKvLayer_ = attnLayers;
   uint32_t totalKvLayers = attnLayers + (mtpEnabled_ ? 1u : 0u);
   uint64_t gdnBytes = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
-  state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
+  // Zero-GDN models (e.g. a synthetic checkpoint with only a full-attention
+  // layer) require no GDN recurrent state. Allocate the state buffer only when
+  // the architecture actually has GDN layers, leaving state_ a natural null
+  // Buffer (VK_NULL_HANDLE, size 0, address 0) otherwise. This avoids the
+  // zero-size Vulkan buffer/memory operations that crash construction.
+  if (gdnLayers > 0)
+    state_ = gpu_.alloc(gdnLayers * gdnBytes, "gdn state");
   const uint64_t kvTotalBytes = allocate_kv_banks(totalKvLayers);
-  if (mtpEnabled_) {
+  if (mtpEnabled_ && gdnLayers > 0) {
     uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
     specState_ = gpu_.alloc(state_.size, "spec gdn backup");
     specGdnQkv_ = gpu_.alloc(uint64_t(gdnLayers) * MaxVerify * C * 4, "spec gdn qkv");
@@ -293,6 +302,9 @@ void Model::upload_weights() {
       names.push_back(t), sizes[t] = m.tensor(t).size;
   };
   std::vector<const sq::Weight *> all;
+  // SHI3-G8 probe weights: their core/scale tensors resolve via the GGUF data section.
+  for (const sq::Weight *w : m.shi3g8_weights())
+    all.push_back(w);
   for (const char *top : {"text.final_norm", "text.output_head"})
     all.push_back(&m.weight(top));
   for (uint32_t i = 0; i < m.config().layers; ++i) {
@@ -418,7 +430,7 @@ void Model::upload_weights() {
   for (std::size_t a = 0; a < used.size(); ++a)
     arenas_.push_back(opt_.a4 ? gpu_.alloc_exportable(used[a], "weight arena")
                               : gpu_.alloc(used[a], "weight arena"));
-  // Optional 16-row interleaved gate/up permutation (ยง4.2) performed in-place on GPU arenas.
+  // Optional 16-row interleaved gate/up permutation (ง4.2) performed in-place on GPU arenas.
   std::vector<std::string> permTensors;
   if (permGateUp_) {
     for (uint32_t i = 0; i < m.config().layers; ++i) {
@@ -598,7 +610,8 @@ void Model::reset() {
   }
   pos_ = 0;
   lastLogits_.clear();
-  gpu_.fill_zero(state_);
+  if (state_.buffer)
+     gpu_.fill_zero(state_);
   reset_kv_banks();
 }
 
@@ -852,11 +865,17 @@ std::vector<float> Model::probe(const std::string &name, uint32_t expert,
   gpu_.begin();
   gpu_.copy(io_, 0, scratch_, off_["big"], w.k * 4);
   gpu_.barrier();
-  record_quant(S + off_["big"], w.rotated ? addr(w.signs) : 0, addr(w.inputScale), 0,
-               uint32_t(w.k), 0, scaleRow, 0, 1);
-  gpu_.barrier();
+  if (w.codec != sq::Codec::SHI3G8) {
+    record_quant(S + off_["big"], w.rotated ? addr(w.signs) : 0, addr(w.inputScale), 0,
+                 uint32_t(w.k), 0, scaleRow, 0, 1);
+    gpu_.barrier();
+  }
   uint64_t outOff = uint64_t(w.k) * 4 + 256;
-  if (w.codec == sq::Codec::I8) {
+  if (w.codec == sq::Codec::SHI3G8) {
+    GemvShi3G8Push p{addr(w.core), addr(w.outputScale), addr(w.inputScale), S + off_["big"],
+                     io_.address + outOff, rows, uint32_t(w.k / 32)};
+    gpu_.dispatch(pipe_["shi3_g8"], p, rows);
+  } else if (w.codec == sq::Codec::I8) {
     GemvI8Push p{addr(w.core) + uint64_t(expert) * rows * w.k, S + off_["a8"],
                  addr(w.outputScale) + uint64_t(expert) * rows * 2, io_.address + outOff, 0,
                  uint32_t(w.k), rows, 0, 0};
@@ -1197,7 +1216,7 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
   sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
-  if (!sn.state.buffer)
+  if (state_.buffer && !sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
   const uint64_t sliceStride = uint64_t(opt_.capacity) * kvElemBytes_;
   const uint64_t sliceBytes = uint64_t(pos_) * kvElemBytes_;
@@ -1226,7 +1245,8 @@ void Model::snapshot(uint32_t slot, bool saveKv) {
   const uint32_t H = ck_.config().hidden;
   const uint32_t hidElems = isQwen4_ ? (ck_.config().hcCount * H) : H;
   gpu_.begin();
-  gpu_.copy(state_, 0, sn.state, 0, state_.size);
+  if (state_.buffer)
+     gpu_.copy(state_, 0, sn.state, 0, state_.size);
   if (saveKv && pos_ > 0) {
     for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
       const uint32_t slices = kv_bank_slices(bank);
@@ -1284,7 +1304,8 @@ bool Model::restore(uint32_t slot) {
   if (!dspark_ && mtpEnabled_ && !isInkling_ && sn.lastHidden.size() == hidElems)
     std::memcpy(io_.map, sn.lastHidden.data(), uint64_t(hidElems) * 4u);
   gpu_.begin();
-  gpu_.copy(sn.state, 0, state_, 0, state_.size);
+  if (state_.buffer)
+     gpu_.copy(sn.state, 0, state_, 0, state_.size);
   if (sn.hasKv && sn.pos > 0) {
     for (uint32_t bank = 0; bank < kv_bank_count(); ++bank) {
       const uint32_t slices = kv_bank_slices(bank);
@@ -1497,7 +1518,7 @@ bool Model::load_snapshot(uint32_t slot, const std::filesystem::path &path) {
     snapshots_.resize(slot + 1);
   auto &sn = snapshots_[slot];
   sn.valid = false; // Growing or filling a later bank can fail after earlier banks changed.
-  if (!sn.state.buffer)
+  if (state_.buffer && !sn.state.buffer)
     sn.state = gpu_.alloc(state_.size, "snapshot");
   reserve_snapshot_kv(sn.kv, hdr.pos);
   if (dsBytes > 0 && sn.dsparkKv.size < dsBytes) {
