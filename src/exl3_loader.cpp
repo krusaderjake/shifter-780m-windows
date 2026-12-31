@@ -1512,6 +1512,79 @@ void Checkpoint::load_llama_gguf(const std::filesystem::path &first) {
   load_gguf_experts(first);
 }
 
+// Metadata-only GGUF metadata reader: walks the KV section and stores kv strings
+// (ggufKvStr_) and numeric scalars + bounded numeric arrays (ggufKv_), so that
+// config_from_gguf() can build the native Config. Never reads tensor values and
+// never materializes a shard (no MappedFile is pushed to shards_). EXL3/GGUF only.
+void Checkpoint::load_gguf_kv(const std::filesystem::path &first) {
+  eng::MappedFile mf(first);
+  const uint8_t *base = mf.base();
+  const std::size_t sz = mf.size();
+  std::size_t off = 0;
+  auto need = [&](std::size_t n) { if (off + n > sz) throw Error("truncated GGUF " + first.string()); };
+  auto u32 = [&]() { need(4); uint32_t v; std::memcpy(&v, base + off, 4); off += 4; return v; };
+  auto u64 = [&]() { need(8); uint64_t v; std::memcpy(&v, base + off, 8); off += 8; return v; };
+  auto str = [&]() { uint64_t n = u64(); need(n); std::string v(reinterpret_cast<const char *>(base + off), n); off += n; return v; };
+  static const uint32_t sizes[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+  std::function<void(uint32_t)> skip = [&](uint32_t t) {
+    if (t == 8) { const uint64_t n = u64(); off += n; }
+    else if (t == 9) {
+      const uint32_t at = u32();
+      const uint64_t n = u64();
+      if (at == 8 || at == 9) { for (uint64_t i = 0; i < n; ++i) skip(at); }
+      else { if (at > 12) throw Error("bad GGUF array type"); off += n * sizes[at]; }
+    } else { if (t > 12) throw Error("bad GGUF value type"); off += sizes[t]; }
+  };
+  auto num = [&](uint32_t t) -> double {
+    switch (t) {
+    case 0: { need(1); uint8_t v = base[off]; off += 1; return v; }
+    case 1: { need(1); int8_t v; std::memcpy(&v, base + off, 1); off += 1; return v; }
+    case 2: { need(2); uint16_t v; std::memcpy(&v, base + off, 2); off += 2; return v; }
+    case 3: { need(2); int16_t v; std::memcpy(&v, base + off, 2); off += 2; return v; }
+    case 4: return double(u32());
+    case 5: { uint32_t v = u32(); return double(int32_t(v)); }
+    case 6: { uint32_t v = u32(); float f; std::memcpy(&f, &v, 4); return f; }
+    case 7: { need(1); uint8_t v = base[off]; off += 1; return v ? 1.0 : 0.0; }
+    case 10: return double(u64());
+    case 11: { uint64_t v = u64(); return double(int64_t(v)); }
+    case 12: { uint64_t v = u64(); double d; std::memcpy(&d, &v, 8); return d; }
+    default: throw Error("bad GGUF value type");
+    }
+  };
+  if (u32() != 0x46554747u) throw Error("not a GGUF file: " + first.string());
+  if (u32() != 3u) throw Error("GGUF version 3 expected: " + first.string());
+  const uint64_t nTensors = u64();   // GGUF header: n_tensors (u64)
+  const uint64_t nKv = u64();        // GGUF header: n_kv (u64)
+  for (uint64_t i = 0; i < nKv; ++i) {
+    std::string key = str();
+    uint32_t t = u32();
+    if (t == 8) { ggufKvStr_[key] = str(); continue; }
+    if (t <= 12 && t != 8 && t != 9) { ggufKv_[key] = {num(t)}; continue; }
+    if (t == 9) {
+      const std::size_t save = off;
+      const uint32_t at = u32();
+      const uint64_t n = u64();
+      if (at == 8 && n <= (1u << 16)) {
+        std::string joined;
+        for (uint64_t i = 0; i < n; ++i) {
+          if (i) joined += '\n';
+          joined += str();
+        }
+        ggufKvStr_[key] = std::move(joined);
+        continue;
+      }
+      if (at <= 12 && at != 8 && at != 9 && n <= (1u << 16)) {
+        std::vector<double> v(n);
+        for (auto &x : v) x = num(at);
+        ggufKv_[key] = std::move(v);
+        continue;
+      }
+      off = save;
+    }
+    skip(t);
+  }
+}
+
 void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
   if (!isExl3_) throw Error("load_gguf_experts requires an EXL3 directory model");
   auto tStart = std::chrono::steady_clock::now();
@@ -1628,7 +1701,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
   if (ggufOnly_) {
     auto te = tensors.find("token_embd.weight");
     if (te == tensors.end() || te->second.dims.size() != 2) throw Error("GGUF has no token_embd.weight");
-    gguf_config(uint32_t(te->second.dims[1]));
+    config_from_gguf(uint32_t(te->second.dims[1]));
   }
   std::map<std::string, int> typeCount;
   auto env_on = [](const char *n) { const char *v = std::getenv(n); return v && *v && std::string(v) != "0"; };
@@ -2029,7 +2102,85 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
 
 // Qwen4 configuration from the llama.cpp keys (qwen4exp.*), checked field by field against config.json
 // of the same model; values that llama.cpp does not store are the fixed Qwen4 constants of load_exl3_dir.
-void Checkpoint::gguf_config(uint32_t vocab) {
+// Metadata-only GGUF config entry point. Dispatches on general.architecture:
+// preserves the existing qwen4exp path and adds the distinct Ornith (qwen35moe)
+// path; rejects any other architecture. Reads only the GGUF metadata (kv strings
+// + numeric arrays), never tensor values.
+void Checkpoint::config_from_gguf(uint32_t vocab) {
+  auto arch = ggufKvStr_.count("general.architecture") ? ggufKvStr_.at("general.architecture") : std::string();
+  if (arch == "qwen4exp") {
+    config_from_qwen4exp(vocab);
+  } else if (arch == "qwen35moe") {
+    config_from_qwen35moe(vocab);
+  } else {
+    throw Error("GGUF architecture '" + arch + "' is not supported (qwen4exp/qwen35moe only)");
+  }
+}
+
+// Parse the Ornith (qwen35moe) architecture metadata into native Config fields.
+// Reuses the bounded Config fields only; avoids adding qwen4 hyperconnection
+// fields for Ornith. Preserves identity (modelType = qwen35_moe_text).
+void Checkpoint::config_from_qwen35moe(uint32_t vocab) {
+  auto get = [&](const std::string &key) -> const std::vector<double> & {
+    auto it = ggufKv_.find("qwen35moe." + key);
+    if (it == ggufKv_.end() || it->second.empty()) throw Error("GGUF has no key qwen35moe." + key);
+    return it->second;
+  };
+  auto u = [&](const std::string &key) { return uint32_t(get(key)[0]); };
+  Config &k = config_;
+  k.modelType = "qwen35_moe_text";
+  k.layers = u("num_hidden_layers");
+  k.hidden = u("hidden_length");
+  k.heads = u("num_attention_heads");
+  k.kvHeads = u("num_key_value_heads");
+  k.headDim = u("head_dim");
+  k.vocab = u("vocab_size");
+  k.experts = u("num_experts");
+  k.topK = u("num_experts_per_tok");
+  k.expertFf = u("moe_intermediate_size");
+  k.sharedFf = u("shared_expert_intermediate_size");
+  k.convKernel = u("sconv_kernel_size");
+  k.swaWindow = u("sliding_window_size");
+  k.eps = float(get("rms_norm_eps")[0]);
+  // rotary: head_dim is the default; a rope.dimension_count key (if present) wins.
+  k.rotaryDim = u("head_dim");
+  if (ggufKv_.count("qwen35moe.rope.dimension_count")) k.rotaryDim = u("rope.dimension_count");
+  if (ggufKv_.count("qwen35moe.rope.freq_base")) k.ropeTheta = float(get("rope.freq_base")[0]);
+  // Layer-type -> per-layer full attention. Prefer the string layer_types (canonical,
+  // matches the EXL3 parse_map path); fall back to the numeric recurrent_layers.
+  k.fullAttention.clear();
+  const char *layerKey = "qwen35moe.layer_types";
+  if (ggufKvStr_.count(layerKey)) {
+    const std::string &joined = ggufKvStr_.at(layerKey);
+    std::vector<std::string> parts;
+    std::size_t pos = 0;
+    while (pos <= joined.size()) {
+      std::size_t eol = joined.find('\n', pos);
+      if (eol == std::string::npos) eol = joined.size();
+      if (pos < eol) parts.push_back(joined.substr(pos, eol - pos));
+      if (eol == joined.size()) break;
+      pos = eol + 1;
+    }
+    if (parts.size() >= k.layers) {
+      for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(parts[L] == "full_attention");
+    }
+  }
+  if (k.fullAttention.size() < k.layers) {
+    const auto &rec = get("attention.recurrent_layers");
+    if (rec.size() < k.layers) throw Error("GGUF qwen35moe.attention.recurrent_layers is too short");
+    k.fullAttention.clear();
+    for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(rec[L] == 0.0);
+  }
+  k.vocab = vocab;
+  std::fprintf(stderr,
+               "gguf: config from the GGUF (qwen35moe): %u layers (zu full attn) hidden %u, heads %u/%u x %u, "
+               "experts %u top-%u ff %u/%u, conv %u swa %u, rope %u theta %.0f, eps %g, vocab %u\n",
+               k.layers, size_t(std::count(k.fullAttention.begin(), k.fullAttention.end(), true)), k.hidden,
+               k.heads, k.kvHeads, k.headDim, k.experts, k.topK, k.expertFf, k.sharedFf, k.convKernel, k.swaWindow,
+               k.rotaryDim, double(k.ropeTheta), double(k.eps), k.vocab);
+}
+
+void Checkpoint::config_from_qwen4exp(uint32_t vocab) {
   auto arch = ggufKvStr_.count("general.architecture") ? ggufKvStr_.at("general.architecture") : std::string();
   if (arch != "qwen4exp") throw Error("GGUF architecture '" + arch + "' is not supported (qwen4exp only)");
   auto get = [&](const std::string &key) -> const std::vector<double> & {

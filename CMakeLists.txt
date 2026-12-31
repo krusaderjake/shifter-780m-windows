@@ -228,6 +228,19 @@ if(MSVC)
 endif()
 
 
+# qwen35moe_meta_config_test: native metadata-only config test for the Ornith
+# (qwen35moe) architecture (Phase 3B.4B). Verifies load_gguf_kv + config_from_gguf
+# build the native Config from a synthetic qwen35moe.* GGUF metadata fixture,
+# rejecting unsupported archs; no model weights, GPU, model construction,
+# tokenizer, or weight/tensor-value reads. Requires engine_objs for Checkpoint.
+add_executable(qwen35moe_meta_config_test tests/qwen35moe_meta_config_test.cpp)
+target_link_libraries(qwen35moe_meta_config_test PRIVATE engine_objs)
+target_include_directories(qwen35moe_meta_config_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(qwen35moe_meta_config_test PRIVATE /W3)
+endif()
+
+
 # vk_diag_report_test: pure C++ report + classification (no vulkan.h).
 # Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
 # (vk_diagnostic) is deferred to kruserver where the SDK exists.

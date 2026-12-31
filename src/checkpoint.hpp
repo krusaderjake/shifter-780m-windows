@@ -112,6 +112,14 @@ public:
   // Whole model from a llama.cpp GGUF (qwen4exp), no EXL3 directory.
   void load_llama_gguf(const std::filesystem::path &first);
   bool gguf_only() const { return ggufOnly_; }
+  // Parse GGUF metadata (kv strings + numeric arrays) into the config maps,
+  // before config_from_gguf(). Metadata-only: never reads tensor values, never
+  // materializes a shard. EXL3/GGUF only.
+  void load_gguf_kv(const std::filesystem::path &first);
+  // Parse the GGUF architecture metadata (qwen4exp.* / qwen35moe.*) into native
+  // Config fields. Dispatches on general.architecture; preserves identity,
+  // rejects unsupported architectures. Metadata-only config entry point.
+  void config_from_gguf(uint32_t vocab);
   const std::vector<uint32_t> &mtp_proposal() const { return mtpProposal_; }
   Bytes tensor(const std::string &name) const; // by model-map storage name
   bool has_tensor(const std::string &name) const {
@@ -150,6 +158,10 @@ private:
   void load_exl3_dir(const std::filesystem::path &dir);
   void load_mtp_into(const void *stStore); // sq::StStore (defined in exl3_loader.cpp)
 
+  // Ornith (qwen35moe) / qwen4exp GGUF metadata -> native Config (private dispatch).
+  void config_from_qwen4exp(uint32_t vocab);
+  void config_from_qwen35moe(uint32_t vocab);
+
   bool isExl3_ = false;
   std::vector<eng::MappedFile> shards_;
   std::map<std::string, Bytes> direct_;
@@ -163,7 +175,6 @@ private:
   uint32_t exl3EmbedK_ = 0;
   std::vector<float> exl3EmbedSigns_;
   // GGUF token embedding (ENGINE_GGUF_ALL): rows dequantized on the fly from the mapped file.
-  void gguf_config(uint32_t vocab);
   bool ggufOnly_ = false;
   std::map<std::string, std::vector<double>> ggufKv_;
   std::map<std::string, std::string> ggufKvStr_;

@@ -60,13 +60,25 @@ struct Cursor {
 } // namespace
 
 Checkpoint::Checkpoint(const std::filesystem::path &path) {
+  std::puts("CK: enter");
   if (std::filesystem::is_directory(path)) {
     load_exl3_dir(path);
     return;
   }
   if (is_llama_gguf(path)) {
+    std::puts("CK: is_llama_gguf=true -> load_llama_gguf");
     load_llama_gguf(path);
     return;
+  }
+  {
+    static bool dbg = (std::getenv("CK_DEBUG") != nullptr && std::getenv("CK_DEBUG")[0] != '\0');
+    if (dbg) {
+      std::fprintf(stderr, "CK_DEBUG is_dir=%d is_gguf=%d exists=%d size=%zu\n",
+                   (int)std::filesystem::is_directory(path),
+                   is_llama_gguf(path),
+                   (int)std::filesystem::exists(path),
+                   (size_t)std::filesystem::file_size(path));
+    }
   }
   eng::MappedFile mf(path);
   shards_.push_back(std::move(mf));
@@ -74,6 +86,7 @@ Checkpoint::Checkpoint(const std::filesystem::path &path) {
   size_ = shards_[0].size();
   fd_ = shards_[0].fd();
   parse_header();
+  std::puts("CK: done");
 }
 
 Checkpoint::~Checkpoint() {
