@@ -481,6 +481,39 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `.status\` artifacts and the `*.obj`/`*.pdb` build artifacts are left uncommitted. Normal
   push to `origin/windows-port`; verify sync.
 
+## Phase 3B.4B — Corrected metadata-only `qwen35moe` config (`load_gguf_kv` + `config_from_gguf`) **COMPLETE**
+
+- **Scope:** bounded, independently tested metadata-only config path for the Ornith (`qwen35moe`)
+  family. Recognizes `qwen35moe` (namespace `qwen35moe.*`), parses metadata into native `Config`
+  fields, and rejects any unsupported architecture for execution. Metadata only — **no** model
+  loaded, **no** weight/tensor reads, **no** conversion, **no** download, **no** GPU, **no** MoE
+  dispatch, **no** tokenizer.
+- **M3 (the decisive native test) — PASS, exit 0:** `build\qwen35moe_meta_config_test.exe` —
+  **21 checks PASS**. Case 1 builds the native `Config` from synthetic `qwen35moe.*` metadata via
+  `Checkpoint::load_gguf_kv()` + `config_from_gguf(64000)` (dispatch → `config_from_qwen35moe`);
+  `modelType=qwen35_moe_text`, layers 41, hidden 2048, heads 16/2, headDim 64, vocab 64000,
+  experts 256 top-8, expert/shared ff 4096, conv 4, sliding window 512, rotary 64, rope theta 1e7,
+  eps 1e-05, `fullAttention` 10/41 true (interval-4). Case 2 rejects an unsupported arch
+  (`GGUF architecture 'not_supported' is not supported (qwen4exp/qwen35moe only)`).
+- **M4 (decisive bug found and corrected):** `load_gguf_kv` read the 4th GGUF header field —
+  `n_tensors` — into `nKv` instead of the real `n_kv`. The KV loop never ran, so **no**
+  `qwen35moe.*` keys loaded and `config_from_gguf` threw `"GGUF architecture '' is not supported"`.
+  Fixed to read `n_tensors` then `n_kv` in the correct order — matching the proven production GGUF
+  parser at `src/exl3_loader.cpp:1621` (`const uint64_t nTensors = u64(), nKv = u64();`). The
+  production dispatch path (exl3_loader.cpp:1704) uses its own self-contained parser and does not
+  call `load_gguf_kv`, so the fix is isolated to the metadata-only test path.
+- **M5 (trusted-reference cross-check):** the bounded parser's KV offsets match the Python packer
+  `tools/pack_qwen35moe_meta.py` exactly — the `meta` fixture carries `general.architecture` plus
+  18 `qwen35moe.*` keys (**19 KV entries**, `n_tensors=0`, `n_kv=19`); all 19 loaded in order.
+- **M6 (cleaned up):** removed the temporary Win32 SEH crash handler and all `DBG` instrumentation
+  added during the crash investigation; build is clean except pre-existing warnings (`getenv`,
+  the production debug `fprintf` at exl3_loader.cpp:2176).
+- **Git:** branch `windows-port`, HEAD `2928155`, in sync with `origin/windows-port` (on push).
+  Committed **all implementation + tests together** (src/exl3_loader.cpp, checkpoint.{hpp,cpp},
+  tests/qwen35moe_meta_config_test.cpp, CMakeLists.txt, tools/pack_qwen35moe_meta.py, the three
+  `fixtures/ornith_meta_*_gguf`); untracked diagnostic scratch (`diag_*`, `probe*`, `.status\`,
+  `tests/qwen36_fa_slice.cpp`) left uncommitted.
+
 ## Phase 3B.4A — Shifter ↔ Kruse Ornith `qwen35moe` architecture compatibility roadmap **COMPLETE**
 
 - **Scope:** bounded read-only mapping of the architecture compatibility gaps between the native
@@ -527,7 +560,7 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
   build (M3/M4)**, **Phase 3A.2 shader compilation + validation (M5/M6)**, **Phase 3A.3 native
-  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading**, and **Phase 3B.3C.2 production SHI3-G8 Vulkan dispatch** all **COMPLETE** —
+  compute smoke test (M7)**, and **Phase 3A.4 reproducible build workflow (M8)**, and **Phase 3B.3A genuine Shifter Quant native build + SHI3 quantize/dequantize, and Phase 3B.3B recover SHI3 verification + bounded GGUF tensor reading**, and **Phase 3B.3C.2 production SHI3-G8 Vulkan dispatch, and Phase 3B.4B metadata-only qwen35moe config (load_gguf_kv + config_from_gguf)** all **COMPLETE** —
   committed and pushed to `origin/windows-port`; the branch is in sync with the remote. The native
   `engine.exe` links against the genuine `vulkan::vulkan` loader; verified portability
   (`src/posix_shim.hpp`, `_open_osfhandle` mapped file, guarded `<unistd.h>`, `SYSTEM_INFO` page size,
