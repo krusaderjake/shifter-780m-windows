@@ -241,6 +241,22 @@ if(MSVC)
 endif()
 
 
+# ornith_tensor_mapping_test: native metadata-only tensor-descriptor -> native
+# Shifter expert-contract + stacked layout test for the Ornith (qwen35moe) path
+# (Phase 3B.4C). Exercises ornith::map_expert + StackedLayout against synthetic
+# TensorDescriptors (name/shape/type only) mirroring the recorded
+# blk.N.ffn_{down,gate,up}_exps.weight (BF16, shape (512,2048,256), type 30);
+# NO model weights, GPU, model construction, tokenizer, or weight/tensor-value
+# reads. Self-contained: does not require engine_objs.
+add_executable(ornith_tensor_mapping_test
+  tests/ornith_tensor_mapping_test.cpp
+  src/ornith_tensor_mapping.cpp)
+target_include_directories(ornith_tensor_mapping_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(ornith_tensor_mapping_test PRIVATE /W3)
+endif()
+
+
 # vk_diag_report_test: pure C++ report + classification (no vulkan.h).
 # Self-contained; compiles + unit-tests on the Mac. The Vulkan enumeration path
 # (vk_diagnostic) is deferred to kruserver where the SDK exists.
