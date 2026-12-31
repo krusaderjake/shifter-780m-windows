@@ -473,8 +473,11 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   scratch artifact). Rebuild + dispatch test re-ran **≥2×** (both PASS, exit 0, max abs error
   2.98e-08) confirming the cleanup is behavior-preserving; `Select-String` for the diagnostic
   patterns returns **no matches**.
-- **Git:** branch `windows-port`, HEAD `4d7a275`, in sync with `origin/windows-port`. Commit
-  **only** the assignment files (`src/model.cpp` modified, this doc + this status entry); the
+- **Git:** branch `windows-port`, HEAD `46e1947`, in sync with `origin/windows-port`. Commit
+  **only** the assignment files (`src/checkpoint.hpp`/`src/checkpoint.cpp` (shi3g8_weights declaration + definition),
+  `src/exl3_loader.cpp` (::close(fd) fd-lifetime fix), `tests/shi3_g8_dispatch_test.cpp`
+  (new), `tools/pack_shi3_g8_probe.py` (new), `CMakeLists.txt` (engine_objs lib + codec
+  registration + shi3_g8_dispatch_test target) modified, this doc + this status entry); the
   `.status\` artifacts and the `*.obj`/`*.pdb` build artifacts are left uncommitted. Normal
   push to `origin/windows-port`; verify sync.
 
