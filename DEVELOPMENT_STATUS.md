@@ -481,6 +481,48 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   `.status\` artifacts and the `*.obj`/`*.pdb` build artifacts are left uncommitted. Normal
   push to `origin/windows-port`; verify sync.
 
+## Phase 3B.4A — Shifter ↔ Kruse Ornith `qwen35moe` architecture compatibility roadmap **COMPLETE**
+
+- **Scope:** bounded read-only mapping of the architecture compatibility gaps between the native
+  engine and Ornith's `qwen35moe` family, producing an actionable tensor/architecture roadmap.
+  Read-only metadata only — **no** model loaded, **no** weight reads, **no** inference, **no**
+  conversion. Documented in `docs/windows-port/PHASE-3B.4A-ORNITH-ARCHITECTURE.md`.
+- **Outcome: documented incompatibility (correct).** The engine recognizes only one Qwen4 MoE
+  architecture (`qwen4exp` → `qwen4_moe_text`); Ornith is a distinct family (`qwen35moe`). The
+  mismatch is a structural gap across three independent axes — namespace, hyper-connection
+  geometry, and expert-tensor naming. We do **not** remove architecture checks to make Ornith
+  appear supported; we do **not** assume `qwen35moe` == an existing Qwen arch.
+- **The three gates (all stop Ornith):**
+  1. **Gate 1** — `is_llama_gguf` (`src/exl3_loader.cpp:1461`): `ok && arch && !shifter`. Ornith
+     sets `general.architecture = qwen35moe`, no `shifter.*` keys → **passes** (necessary, not
+     sufficient).
+  2. **Gate 2** — `gguf_config` (`src/exl3_loader.cpp:2032`): the **decisive** arch gate —
+     `arch != "qwen4exp"` → `unsupported`. Every field is read via the required `qwen4exp.*`
+     namespace; Ornith's `qwen35moe.*` keys are not recognized → **fails**.
+  3. **Gate 3** — `qwen4_init` geometry gate (`src/qwen4.cpp:189`): fixed qwen4 kernel geometry
+     (`hcCount == 4`, `hcLowrank == 256`, ...); Ornith defines **no** `hyper_connection.*` →
+     **fails**.
+- **Ornith is a GDN recurrent-attention family** (`full_attention_interval=4`, `ssm.*`), lacking
+  all of qwen4's specific feature namespaces (`hyper_connection.*`, `attention.indexer.*`
+  QSA/HGLI, `ple.*` n-gram embeddings, `attention.compress_ratios`). Expert tensors use plain
+  llama.cpp naming `blk.N.ffn_{down,gate,up}_exps.weight` (shape `(512,2048,256)`, bf16, type 30)
+  vs the engine's shifter-mapped `text.layers.{L}.moe.experts.0.{gate,up,down}`.
+- **Memory feasibility (metadata-derived, from `scripts\windows\ornith_mem.py` — green):** 123
+  expert tensors × 268,435,456 elements each; bf16 ~61.50 GiB; SHI3-G8 packed payload ~13.45 GiB
+  (3.5 bpw, exact block arithmetic); total bf16 checkpoint (2 shards) ~66.19 GiB. Does **not**
+  verify fit against 780M device VRAM.
+- **VUID notes (recorded, not fixed):** `VUID-RuntimeSpirv-Workgroup-06530` (shared size
+  55296 > 32768) + `VUID-RuntimeSpirv-vulkanMemoryModel-06265` — driver/spec observations about
+  the existing shader; unrelated to the Ornith path, which is not dispatched.
+- **Verified metadata (both shards, read-only):** shard 1 `qwen35moe`, 424 tensors, 37.02 GiB;
+  shard 2 `general.architecture` absent, 329 tensors, 29.16 GiB; total 66.19 GiB; 23+18 expert
+  tensors (`blk.N.ffn_down_exps.weight`, type 30). Token embedding lives in `token_embd.weight`.
+- **Git:** branch `windows-port`, HEAD `6223432`, in sync with `origin/windows-port`. Committed
+  **only** the doc (`PHASE-3B.4A-ORNITH-ARCHITECTURE.md`) + the two bounded scripts
+  (`scripts\windows\ornith_gguf_meta.py`, `scripts\windows\ornith_mem.py`); all other untracked
+  diagnostics (build artifacts, `tests/qwen36_fa_slice.cpp`, `_gguf_inspect.py`, `.status\`
+  probes) left uncommitted.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine
