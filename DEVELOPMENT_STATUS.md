@@ -556,6 +556,43 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   diagnostics (build artifacts, `tests/qwen36_fa_slice.cpp`, `_gguf_inspect.py`, `.status\`
   probes) left uncommitted.
 
+## Phase 3B.4C — Ornith expert tensor layout hardening + mapping-checkpoint consolidation **COMPLETE**
+
+- **Scope:** bounded, metadata-only verification of the qwen35moe **expert tensor** layout and its
+  mapping to the native Shifter expert path. Exercises `src/ornith_tensor_mapping.{hpp,cpp}`
+  (`map_expert` + `StackedLayout`) and the test `tests/ornith_tensor_mapping_test.cpp` — **no**
+  model loaded, **no** weight/tensor-value reads, **no** GPU, **no** MoE dispatch, **no** conversion,
+  **no** download. The module derives the native path `text.layers.{N}.moe.experts.0.{gate,up,down}`
+  and the stacked-expert layout math from a descriptor's *name + shape + type* only.
+- **Layout contract (verified + corrected).** The recorded expert descriptors carry the stacked
+  expert count (256) as the **trailing** dim, but the two projection dims differ **by orientation**:
+  - `blk.N.ffn_down_exps.weight` → `(512, 2048, 256)`
+  - `blk.N.ffn_gate_exps.weight` → `(2048, 512, 256)`
+  - `blk.N.ffn_up_exps.weight`   → `(2048, 512, 256)`
+  The previous test hardcoded `(512,2048,256)` for **all three**; corrected to per-projection
+  shapes. The layout math is **orientation-independent**: `per_expert` = product of the two
+  non-expert dims = `512*2048` = `2048*512` = `1,048,576` for every projection (experts=256,
+  total_elements = 268,435,456, bf16 payload = 536,870,912 bytes).
+- **M1 (metadata-only, decisive).** `build\ornith_tensor_mapping_test.exe` — **55 checks PASS,
+  exit 0**. Covers: native path + slot + layer per block (down); gate/up orientation contract
+  (trailing 256 + orientation-independent `per_expert`); stacked layout math (per_expert,
+  total_elements, payload_bytes, bytes_per_elem bf16, first/last element+byte slices, contiguity);
+  the original guards; and orientation + robustness guards (gate/up first+last byte slices,
+  ambiguous two-expert-dim rejection, no-expert-dim rejection, non-3-dim rejection).
+- **M2 (module generic + verified).** `map_expert` identifies the expert dim (`shape[i]==256`),
+  rejects ambiguous (`>1` expert dim) and absent expert dims, and computes `per_expert` as the
+  product of the non-expert dims — correct for every recorded orientation. Header + test comments
+  updated to the per-projection orientation contract; module logic unchanged (no regression).
+- **M5 (other tensor families — documented, not implemented).** `map_expert` is expert-tensor
+  only (`gate|up|down`). The qwen35moe family's other tensor families — full-attention (attn),
+  conv (`conv*`), SSM/recurrent (`ssm.*`), and token-embedding (`token_embd.weight`) — are
+  **not** mapped by this module (out of scope: not expert projections). Their mapping status is
+  documented here; no code added for them, per the bounded assignment.
+- **Git:** branch `windows-port`, HEAD `<new-commit>`, ahead of `origin/windows-port` by
+  `<N>` commit(s). Committed **only** the assignment changes (`src/ornith_tensor_mapping.{hpp,cpp}`,
+  `tests/ornith_tensor_mapping_test.cpp`, `DEVELOPMENT_STATUS.md`); all untracked diagnostic scratch
+  (`diag_*`, `probe*`, `.status\`, `tests/qwen36_fa_slice.cpp`, build artifacts) left uncommitted.
+
 ## Current milestone and next action
 - **Status:** Phase 0.1 **COMPLETE**; **Phase 1A build foundation**, **Phase 1B mmap port**,
   **Phase 2A compile validation**, **Phase 2B genuine toolchain**, **Phase 3A native engine

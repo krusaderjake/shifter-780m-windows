@@ -5,8 +5,9 @@
 // WITHOUT any model weights, GPU, model construction, tokenizer, or
 // weight/tensor-value reads. Pure metadata only: the test constructs synthetic
 // TensorDescriptor structs (name, shape, ggml type) that mirror the recorded
-// Ornith descriptor `blk.N.ffn_{down,gate,up}_exps.weight` (BF16, shape
-// (512, 2048, 256), type 30) and asserts the derived native contract + layout.
+// Ornith descriptors (BF16, type 30), per-projection orientation: down
+// `(512,2048,256)` vs gate/up `(2048,512,256)`; the stacked expert dim (256)
+// is trailing for all three. It asserts the derived native contract + layout.
 //
 // Success exit 0 (all checks pass); nonzero (any check fails). No files are
 // opened for weight/tensor-value inspection.
@@ -49,11 +50,13 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::puts("ornith: metadata-only tensor-mapping test (no weights / no GPU / no model):\n");
 
-  // The recorded Ornith expert descriptor: blk.N.ffn_{down,gate,up}_exps.weight,
-  // BF16, shape (512, 2048, 256), ggml type 30. The 256 (expert count) is the
-  // TRAILING dim, not the leading dim.
-  const std::vector<uint64_t> kShape{512u, 2048u, 256u};
-  const uint64_t kPer = 512u * 2048u;         // elements per expert
+  // Per-projection recorded Ornith expert descriptors (metadata-only). The
+  // stacked expert count (256) is the TRAILING dim for all three; the two
+  // projection dims differ by orientation: down=(512,2048), gate/up=(2048,512).
+  const std::vector<uint64_t> kDown{512u, 2048u, 256u};   // ffn_down_exps.weight
+  const std::vector<uint64_t> kGate{2048u, 512u, 256u};   // ffn_gate_exps.weight
+  const std::vector<uint64_t> kUp{2048u, 512u, 256u};     // ffn_up_exps.weight
+  const uint64_t kPer = 512u * 2048u;         // elements per expert (orientation-independent)
   const uint64_t kTotal = 256u * kPer;        // 268,435,456
   const uint64_t kPayload = kTotal * 2u;      // bf16 payload bytes
 
@@ -64,30 +67,36 @@ int main() {
     for (uint32_t ln = 0; ln < 4; ++ln) {
       NativeContract c;
       StackedLayout lay;
-      bool ok = map_expert(desc("blk." + std::to_string(ln) + ".ffn_down_exps.weight", kShape, 30), c, lay);
+      bool ok = map_expert(desc("blk." + std::to_string(ln) + ".ffn_down_exps.weight", kDown, 30), c, lay);
       expect("blk." + std::to_string(ln) + " -> down map", ok, true);
       expectStr("blk." + std::to_string(ln) + " -> down path", c.path(),
                 "text.layers." + std::to_string(ln) + ".moe.experts.0.down");
       expect("blk." + std::to_string(ln) + " -> down slot", c.expert, (uint32_t)0);
       expect("blk." + std::to_string(ln) + " -> down layer", c.layer, ln);
+      expect("blk." + std::to_string(ln) + " -> down experts (trailing 256)", lay.experts, (uint64_t)256u);
+      expect("blk." + std::to_string(ln) + " -> down per_expert", lay.per_expert, kPer);
     }
-    // gate + up, same layer
+    // gate + up, same layer — transposed orientation (2048,512,256)
     {
       NativeContract c;
       StackedLayout lay;
-      map_expert(desc("blk.10.ffn_gate_exps.weight", kShape, 30), c, lay);
+      map_expert(desc("blk.10.ffn_gate_exps.weight", kGate, 30), c, lay);
       expectStr("gate path", c.path(), "text.layers.10.moe.experts.0.gate");
-      map_expert(desc("blk.10.ffn_up_exps.weight", kShape, 30), c, lay);
+      expect("gate experts (trailing 256)", lay.experts, (uint64_t)256u);
+      expect("gate per_expert (orientation-independent)", lay.per_expert, kPer);
+      map_expert(desc("blk.10.ffn_up_exps.weight", kUp, 30), c, lay);
       expectStr("up path", c.path(), "text.layers.10.moe.experts.0.up");
+      expect("up experts (trailing 256)", lay.experts, (uint64_t)256u);
+      expect("up per_expert (orientation-independent)", lay.per_expert, kPer);
     }
   }
 
   // ---- Stacked layout math.
   {
-    std::puts("  Stacked layout math (512, 2048, 256), bf16:");
+    std::puts("  Stacked layout math (down 512,2048,256), bf16:");
     NativeContract c;
     StackedLayout lay;
-    map_expert(desc("blk.0.ffn_down_exps.weight", kShape, 30), c, lay);
+    map_expert(desc("blk.0.ffn_down_exps.weight", kDown, 30), c, lay);
     expect("experts (trailing 256)", lay.experts, (uint64_t)256u);
     expect("per_expert = 512*2048", lay.per_expert, kPer);
     expect("total_elements", lay.total_elements(), kTotal);
@@ -118,7 +127,7 @@ int main() {
     {
       NativeContract c;
       StackedLayout lay;
-      bool ok = map_expert(desc("blk.0.ffn_up_exps.weight", kShape, 42 /*quantized/unknown type*/), c, lay);
+      bool ok = map_expert(desc("blk.0.ffn_up_exps.weight", kUp, 42 /*quantized/unknown type*/), c, lay);
       expect("unknown ggml type rejected", ok, false);
     }
     {
@@ -130,14 +139,62 @@ int main() {
     {
       NativeContract c;
       StackedLayout lay;
-      bool ok = map_expert(desc("text.layers.0.moe.experts.0.down", kShape, 30), c, lay);
+      bool ok = map_expert(desc("text.layers.0.moe.experts.0.down", kDown, 30), c, lay);
       expect("non-qwen35moe name rejected", ok, false);
     }
     {
       NativeContract c;
       StackedLayout lay;
-      bool ok = map_expert(desc("blk.0.ffn_bogus_exps.weight", kShape, 30), c, lay);
+      bool ok = map_expert(desc("blk.0.ffn_bogus_exps.weight", kDown, 30), c, lay);
       expect("invalid projection rejected", ok, false);
+    }
+  }
+
+  // ---- Orientation contract + robustness guards (metadata-only).
+  // The stacked expert dim (256) is trailing for every projection; the two
+  // projection dims differ by orientation (down=(512,2048), gate/up=(2048,512)).
+  // The layout math is orientation-independent: per_expert = product of the
+  // non-expert dims for all three.
+  {
+    std::puts("  Orientation contract + robustness guards:");
+    {
+      NativeContract c;
+      StackedLayout lay;
+      map_expert(desc("blk.0.ffn_gate_exps.weight", kGate, 30), c, lay);
+      expect("gate experts (trailing 256)", lay.experts, (uint64_t)256u);
+      expect("gate per_expert = 2048*512", lay.per_expert, (uint64_t)(2048u * 512u));
+      auto g0 = lay.slice_bytes(0);
+      expect("gate slice_bytes(0).start", g0.first, (uint64_t)0u);
+      expect("gate slice_bytes(0).end", g0.second, (uint64_t)(kPer * 2u));
+      auto gl = lay.slice_bytes(255u);
+      expect("gate slice_bytes(255).end", gl.second, (uint64_t)(256u * kPer * 2u));
+    }
+    {
+      NativeContract c;
+      StackedLayout lay;
+      map_expert(desc("blk.0.ffn_up_exps.weight", kUp, 30), c, lay);
+      expect("up per_expert = 512*2048", lay.per_expert, kPer);
+    }
+    // Ambiguous: two dims == 256 -> malformed (two expert dims), rejected.
+    {
+      NativeContract c;
+      StackedLayout lay;
+      bool ok = map_expert(desc("blk.0.ffn_down_exps.weight", {256u, 256u, 256u}, 30), c, lay);
+      expect("ambiguous: two expert dims rejected", ok, false);
+    }
+    // Expert dim absent (no 256) -> not mapped.
+    {
+      NativeContract c;
+      StackedLayout lay;
+      bool ok = map_expert(desc("blk.0.ffn_down_exps.weight", {512u, 2048u, 128u}, 30), c, lay);
+      expect("no expert dim (128) rejected", ok, false);
+    }
+    // Non-3-dim -> rejected.
+    {
+      NativeContract c;
+      StackedLayout lay;
+      bool ok = map_expert(desc("blk.0.ffn_down_exps.weight", {256u, 256u}, 30), c, lay);
+      expect("2-dim shape rejected", ok, false);
     }
   }
 

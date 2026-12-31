@@ -6,9 +6,12 @@
 // layout math. It NEVER reads tensor values, NEVER loads a model, and NEVER
 // routes to production.
 //
-// Recorded Ornith descriptor (from both shards, read-only):
-//   blk.N.ffn_{down,gate,up}_exps.weight   BF16, shape (512, 2048, 256), type 30
-// where 256 is the stacked expert count (the TRAILING dim, not the leading dim).
+// Recorded Ornith descriptor (from both shards, read-only). The stacked expert
+// count (256) is the TRAILING dim for every projection; the two projection dims
+// differ by orientation:
+//   blk.N.ffn_down_exps.weight   BF16, shape (512, 2048, 256), type 30
+//   blk.N.ffn_gate_exps.weight   BF16, shape (2048, 512, 256), type 30
+//   blk.N.ffn_up_exps.weight     BF16, shape (2048, 512, 256), type 30
 //
 #include "ornith_tensor_mapping.hpp"
 

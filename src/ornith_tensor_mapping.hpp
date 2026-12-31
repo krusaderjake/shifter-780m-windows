@@ -36,11 +36,12 @@ struct NativeContract {
 };
 
 // Stacked-expert layout math for a qwen35moe stacked expert tensor such as
-// (512, 2048, 256). The stacked expert count may be any of the three dims (for
-// Ornith's recorded descriptor it is the *trailing* 256, not the leading dim),
-// so the math derives per-expert elements as (all dims) / expert_count rather
-// than assuming experts is shape[0]. Expert e occupies flat elements
-// [e*per, (e+1)*per) and the matching byte range.
+// the recorded descriptors: down=(512,2048,256), gate/up=(2048,512,256). The
+// stacked expert count is the *trailing* 256 (not the leading dim), but the
+// math derives per-expert elements as (all dims) / expert_count rather than
+// assuming experts is shape[0] — so it is orientation-independent: gate/up
+// (2048,512) and down (512,2048) yield the same per_expert. Expert e occupies
+// flat elements [e*per, (e+1)*per) and the matching byte range.
 struct StackedLayout {
   uint64_t experts = 0;          // stacked expert count (256 for Ornith)
   uint64_t per_expert = 0;       // elements per expert (all dims / experts)
