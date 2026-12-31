@@ -490,10 +490,10 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   dispatch, **no** tokenizer.
 - **M3 (the decisive native test) — PASS, exit 0:** `build\qwen35moe_meta_config_test.exe` —
   **21 checks PASS**. Case 1 builds the native `Config` from synthetic `qwen35moe.*` metadata via
-  `Checkpoint::load_gguf_kv()` + `config_from_gguf(64000)` (dispatch → `config_from_qwen35moe`);
-  `modelType=qwen35_moe_text`, layers 41, hidden 2048, heads 16/2, headDim 64, vocab 64000,
-  experts 256 top-8, expert/shared ff 4096, conv 4, sliding window 512, rotary 64, rope theta 1e7,
-  eps 1e-05, `fullAttention` 10/41 true (interval-4). Case 2 rejects an unsupported arch
+  `Checkpoint::load_gguf_kv()` + `config_from_gguf(248320)` (dispatch → `config_from_qwen35moe`);
+  `modelType=qwen35_moe_text`, layers 40 (block_count 41 - nextn 1), hidden 2048, heads 16/2, headDim 256, vocab 248320,
+  experts 256 top-8, expert/shared ff 512, conv 4, rotary 64, rope theta 1e7,
+  eps 1e-05, `fullAttention` 10/40 true (interval-4: layers 3,7,…,39). No sliding window (swaWindow unset; full-attention from full_attention_interval). Case 2 rejects an unsupported arch
   (`GGUF architecture 'not_supported' is not supported (qwen4exp/qwen35moe only)`).
 - **M4 (decisive bug found and corrected):** `load_gguf_kv` read the 4th GGUF header field —
   `n_tensors` — into `nKv` instead of the real `n_kv`. The KV loop never ran, so **no**
@@ -504,11 +504,11 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   call `load_gguf_kv`, so the fix is isolated to the metadata-only test path.
 - **M5 (trusted-reference cross-check):** the bounded parser's KV offsets match the Python packer
   `tools/pack_qwen35moe_meta.py` exactly — the `meta` fixture carries `general.architecture` plus
-  18 `qwen35moe.*` keys (**19 KV entries**, `n_tensors=0`, `n_kv=19`); all 19 loaded in order.
+  19 `qwen35moe.*` keys (**21 KV entries**, `n_tensors=0`, `n_kv=21`); all 21 loaded in order.
 - **M6 (cleaned up):** removed the temporary Win32 SEH crash handler and all `DBG` instrumentation
   added during the crash investigation; build is clean except pre-existing warnings (`getenv`,
   the production debug `fprintf` at exl3_loader.cpp:2176).
-- **Git:** branch `windows-port`, HEAD `2928155`, in sync with `origin/windows-port` (on push).
+- **Git:** branch `windows-port`, HEAD `c767719`, in sync with `origin/windows-port` (on push).
   Committed **all implementation + tests together** (src/exl3_loader.cpp, checkpoint.{hpp,cpp},
   tests/qwen35moe_meta_config_test.cpp, CMakeLists.txt, tools/pack_qwen35moe_meta.py, the three
   `fixtures/ornith_meta_*_gguf`); untracked diagnostic scratch (`diag_*`, `probe*`, `.status\`,
