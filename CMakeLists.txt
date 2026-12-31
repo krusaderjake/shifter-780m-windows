@@ -64,6 +64,7 @@ endif()
 #     Phase 1B mmap port — COMPLETE (committed at a7e9f38 stable build base).
 # ---------------------------------------------------------------------------
 set(ENGINE_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/codec.cpp
   ${CMAKE_SOURCE_DIR}/src/vk.cpp
   ${CMAKE_SOURCE_DIR}/src/checkpoint.cpp
   ${CMAKE_SOURCE_DIR}/src/exl3_loader.cpp
@@ -76,8 +77,22 @@ set(ENGINE_SOURCES
   ${CMAKE_SOURCE_DIR}/src/spec.cpp
   ${CMAKE_SOURCE_DIR}/src/sampler.cpp
   ${CMAKE_SOURCE_DIR}/src/tool_grammar.cpp
-  ${CMAKE_SOURCE_DIR}/src/serve.cpp
-  ${CMAKE_SOURCE_DIR}/src/main.cpp)
+  ${CMAKE_SOURCE_DIR}/src/serve.cpp)
+
+# Engine object library for tests that construct an eng::Model (links model +
+# checkpoint + vk + all supporting .cpp). `engine` links this plus main.cpp.
+add_library(engine_objs STATIC ${ENGINE_SOURCES})
+target_link_libraries(engine_objs PRIVATE Vulkan::Vulkan)
+target_include_directories(engine_objs PUBLIC ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
+if(MSVC)
+  target_compile_options(engine_objs PRIVATE /std:c++20 /W3 /DNOMINMAX)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  target_compile_options(engine_objs -std=c++20 -Wall -Wextra -Wshadow
+    -Wno-missing-field-initializers)
+else()
+  target_compile_options(engine_objs -std=c++20 -Wall -Wextra -Wshadow
+    -Wno-missing-field-initializers)
+endif()
 
 # third_party include (nlohmann/json header).
 include_directories(${CMAKE_SOURCE_DIR}/third_party)
@@ -118,9 +133,13 @@ add_custom_target(spv ALL DEPENDS ${SPV_OUTPUTS})
 #   Unix:  <build>/engine     Windows: <build>/engine.exe
 # Colocated with <build>/spv/*.spv (runtime shader load path = next to exe).
 # ---------------------------------------------------------------------------
-add_executable(engine ${ENGINE_SOURCES})
+add_executable(engine ${CMAKE_SOURCE_DIR}/src/main.cpp)
 
-target_link_libraries(engine PRIVATE Vulkan::Vulkan)
+target_link_libraries(engine PRIVATE engine_objs Vulkan::Vulkan)
+
+target_include_directories(engine PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
+
+target_include_directories(engine PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
 
 # Compiler flags + Release/Debug configuration.
 #   MSVC  : /std:c++20 /W3; lacks -Wshadow (no direct port of Linux flags).
@@ -188,6 +207,15 @@ target_link_libraries(gpu_shi3_smoke_test PRIVATE Vulkan::Vulkan)
 target_include_directories(gpu_shi3_smoke_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 if(MSVC)
   target_compile_options(gpu_shi3_smoke_test PRIVATE /W3)
+endif()
+# shi3_g8_dispatch_test: production dispatch test for SHI3-G8 (Phase 3B.3C.2).
+# Exercises Model::probe on a synthetic GGUF probe weight; the shi3_g8 pipeline
+# dispatches through the production upload/addr path. Test + model+checkpoint+vk.
+add_executable(shi3_g8_dispatch_test tests/shi3_g8_dispatch_test.cpp)
+target_link_libraries(shi3_g8_dispatch_test PRIVATE engine_objs Vulkan::Vulkan)
+target_include_directories(shi3_g8_dispatch_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
+if(MSVC)
+  target_compile_options(shi3_g8_dispatch_test PRIVATE /W3)
 endif()
 # shi3_g8_codec_test: native codec-storage test for SHI3-G8 (Phase 3B.3C.1).
 # Self-contained codec contract: codec.cpp (codec_bits/row_bytes/codec_from_

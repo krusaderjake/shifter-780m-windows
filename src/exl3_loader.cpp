@@ -1463,6 +1463,7 @@ bool is_llama_gguf(const std::filesystem::path &path) {
   if (fd < 0) return false;
   struct stat sb {};
   if (fstat(fd, &sb) != 0 || sb.st_size < 24) { ::close(fd); return false; }
+  ::close(fd);
   eng::MappedFile mf(path);
   const uint8_t *b = mf.base();
   const std::size_t sz = mf.size();

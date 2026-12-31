@@ -345,6 +345,14 @@ const Weight &Checkpoint::weight(const std::string &name) const {
   return it->second;
 }
 
+const std::vector<const Weight *> Checkpoint::shi3g8_weights() const {
+  std::vector<const Weight *> out;
+  for (auto &[name, w] : weights_)
+    if (w.codec == Codec::SHI3G8)
+      out.push_back(&w);
+  return out;
+}
+
 std::vector<Slice> Checkpoint::slices(const std::string &param) const {
   std::vector<Slice> out;
   if (auto t = paramTensor_.find(param); t != paramTensor_.end()) {
