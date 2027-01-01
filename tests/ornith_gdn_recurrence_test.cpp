@@ -960,10 +960,17 @@ int main(int argc, char **argv) {
         int32_t i = (int32_t)(v << 8);
         rawD1[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.5f * (float)i / 2147483648.0f;
       }
-  // Non-identity normW: 1.0 (0x3C00) even BF16 idx, 0.5 (0x3F00) odd.
-  std::vector<uint16_t> normWv((uint64_t)V_HEADS * 128u);
-  for (uint64_t j = 0; j < (uint64_t)V_HEADS * 128u; ++j)
-    normWv[j] = ((j & 1u) == 0u) ? (uint16_t)0x3C00 : (uint16_t)0x3F00;
+  // Explicit fixture shaping: zero the first 128-element column vector
+  // (workgroup 0, (h=0,t=0)) and scale the second (workgroup 1, (h=1,t=0))
+  // by 1e-5 so the norm path is exercised with a nonzero (but tiny) value.
+  for (uint64_t j = 0; j < 128u; ++j) {
+    rawD1[j] = 0.0f;
+    rawD1[128u + j] *= 1e-5f;
+  }
+  // Non-identity normW: 1.0 (0x3F80) even BF16 idx, 0.5 (0x3F00) odd.
+  std::vector<uint16_t> normWv(128u);
+  for (uint64_t j = 0; j < 128u; ++j)
+    normWv[j] = ((j & 1u) == 0u) ? (uint16_t)0x3F80 : (uint16_t)0x3F00;
   // Deterministic gate laid out like out_: gate[(t*vHeads+h)*128+j).
   std::vector<float> gateD1((uint64_t)4u * V_HEADS * 128u);
   for (uint32_t h = 0; h < V_HEADS; ++h)
@@ -972,7 +979,7 @@ int main(int argc, char **argv) {
         gateD1[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.4f * (float)std::sin(0.11 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
 
   NormResult rD1 = run_norm(g, normPipe, 4u, rawD1, normWv, gateD1, 1e-5f, NormErrMode::None);
-  bool d1_ok = (rD1.nonfinite == 0) && (rD1.nonmatch == 0);
+  bool d1_ok = (rD1.nonfinite == 0) && (rD1.nonmatch == 0) && (rD1.guardCorrupt == 0);
   all_ok &= d1_ok;
 
   std::printf("ornith_gdn_norm [D1 negative controls]:\n");
@@ -1155,7 +1162,10 @@ int main(int argc, char **argv) {
 
     bool d2_raw_ok = (rawNonfinite == 0) && (rawNonmatch == 0);
     bool d2_norm_ok = (normNonfinite == 0) && (normNonmatch == 0);
-    bool d2_ok = d2_raw_ok && d2_norm_ok && (maxStatePresErr == 0.0) &&
+    bool statePreserved =
+        (std::memcmp(stateBefore.data(), stateAfter.data(),
+                     nState * sizeof(float)) == 0);
+    bool d2_ok = d2_raw_ok && d2_norm_ok && statePreserved &&
                  (guardCorrupt == 0) && (postGuardCorrupt == 0);
     std::printf("ornith_gdn_norm [D2 integrated (T=4)]: "
                 "raw: matched<=tol=%llu nonfinite=%u nonmatch=%u maxErr=%g  "
