@@ -25,10 +25,12 @@
 
 //
 // Conv B (additive, this file only): persistent GDN convolution-ring
-// continuity across five consecutive single-token GPU dispatches. The ring
-// device address is preserved across dispatches; ring_new compared EXACTLY
-// (std::memcmp), y with the standard tolerance. Same kernel, same ABI, same
-// shader — only the test is extended. Conv A preserved.
+// continuity across five consecutive single-token GPU dispatches with DISTINCT
+// inputs. The ring device address is preserved across dispatches; ring_new
+// compared EXACTLY (std::memcmp), y with the standard tolerance. Each dispatch
+// consumes a distinct C-sized token from a 5*C input sequence; input and
+// weight bit-for-bit preservation are asserted (M2). Same kernel, same ABI,
+// same shader — only the test is extended. Conv A preserved.
 //
 #include "vk.hpp"
 
@@ -355,16 +357,24 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &convPipe) {
   r.matched = r.nonfinite = r.nonmatch = r.guardCorrupt = 0;
   r.maxErr = r.maxRingErr = r.maxYErr = 0.0;
 
-  for (uint64_t e = 0; e < nRing; ++e) {
-    double got = ringp[e];
-    double exp = ref.ring_new[e];
-    if (!std::isfinite(got)) {
-      ++r.nonfinite;
-    } else {
-      double diff = std::abs(got - exp);
-      if (diff > r.maxErr) r.maxErr = diff;
-      if (diff > r.maxRingErr) r.maxRingErr = diff;
-      if (!within_tol(got, exp)) ++r.nonmatch; else ++r.matched;
+  // Ring acceptance (M2): exact memory equality (bit-for-bit) against the
+  // CPU reference. On exact match all ring values count as matched; otherwise
+  // the ring is nonmatching and we compute the worst-case ring error.
+  if (0 == std::memcmp(ringp, ref.ring_new.data(),
+                       (std::size_t)(nRing * sizeof(float)))) {
+    r.matched += (uint32_t)nRing;
+  } else {
+    r.nonmatch += (uint32_t)nRing;
+    for (uint64_t e = 0; e < nRing; ++e) {
+      double got = ringp[e];
+      if (!std::isfinite(got)) {
+        ++r.nonfinite;
+      } else {
+        double exp = ref.ring_new[e];
+        double diff = std::abs(got - exp);
+        if (diff > r.maxErr) r.maxErr = diff;
+        if (diff > r.maxRingErr) r.maxRingErr = diff;
+      }
     }
   }
   for (uint64_t e = 0; e < nY; ++e) {
@@ -381,7 +391,7 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &convPipe) {
   }
   r.guardCorrupt = guardCorrupt;
 
-  std::printf("ornith_gdn_conv: ring=%llu y=%llu  matched(<=tol)=%u nonfinite=%u "
+  std::printf("ornith_gdn_conv: ring=%llu y=%llu matched=%u nonfinite=%u "
               "nonmatch=%u guardCorrupt=%u gChecked=%llu maxRingErr=%g maxYErr=%g maxErr=%g\n",
               (unsigned long long)nRing, (unsigned long long)nY, r.matched, r.nonfinite,
               r.nonmatch, guardCorrupt, (unsigned long long)gChecked, r.maxRingErr,
@@ -398,27 +408,56 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &convPipe) {
 
 // ---------------------------------------------------------------------------
 // Conv B: persistent GDN convolution-ring continuity across five consecutive
-// single-token GPU dispatches. The ring device address is allocated ONCE and
-// reused across all five dispatches (the GPU preserves the ring allocation);
-// each dispatch's ring_new becomes the input ring of the next dispatch.
+// single-token GPU dispatches with DISTINCT inputs. The ring device address is
+// allocated ONCE and reused across all five dispatches (the GPU preserves the
+// ring allocation); each dispatch's ring_new becomes the input ring of the next
+// dispatch.
 //
-//   CPU sequence reference: 5 sequential reference_core computations, each
-//     consuming the ring left by the previous one. seq.ring_new[i], seq.y[i].
+//   Distinct input sequence (M1): 5*C = 40960 FP32, one C-sized token per
+//     dispatch; token i is xSequence.data() + i*C, generated with a distinct
+//     PRNG seed so the five tokens are numerically distinct.
+//   CPU sequence reference (M1): 5 sequential reference_core computations, each
+//     consuming the distinct token i and the ring left by the previous one.
 //   GPU: five consecutive single-token dispatches (begin/dispatch/submit_wait),
-//     each reusing the SAME ring device address and writing to its own y buffer.
-//   Acceptance: every ring state compared EXACTLY (std::memcmp); every y
-//     output compared with the standard tolerance; zero guard corruption.
-//   Numerical comparisons 5*(C + 3*C) = 163840.
+//     each reusing the SAME ring device address and writing to its own y buffer;
+//     the i-th distinct token is written to the x payload before dispatch i.
+//   Input/weight preservation (M2): after each dispatch x still equals the
+//     uploaded token and w the pre-dispatch snapshot, both bit-for-bit.
+//   Acceptance: every ring state compared EXACTLY (std::memcmp); every y output
+//     compared with the standard tolerance; x/w preserved on all 5 dispatches;
+//     zero guard corruption. Numerical comparisons 5*(C + 3*C) = 163840.
 // ---------------------------------------------------------------------------
 struct SeqRef {
   std::vector<float> ring_new[5];  // ring state after each dispatch (3*C FP32)
   std::vector<float> y[5];         // output after each dispatch (C FP32)
 };
 
-static void sequence_reference(const float *x, const uint16_t *w,
+// Distinct-token input sequence: 5*C FP32, one C-sized token per dispatch.
+// Each token is generated with a distinct PRNG seed so the five inputs are
+// numerically distinct (the continuity test exercises a changing input). The
+// token for dispatch i is xSequence.data() + i*C.
+static std::vector<float> make_x_sequence() {
+  std::vector<float> seq((uint64_t)5 * C);
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  for (int i = 0; i < 5; ++i) {
+    std::mt19937 tr((uint32_t)(0x11110000u + (uint32_t)i));
+    float *tok = seq.data() + (uint64_t)i * C;
+    for (uint64_t j = 0; j < C; ++j) {
+      tok[j] = 0.2f * (float)uni(tr);
+    }
+  }
+  return seq;
+}
+
+static void sequence_reference(const float *xSequence, const uint16_t *w,
                                const std::vector<float> &ring0, SeqRef &seq) {
   std::vector<float> state = ring0;
   for (int i = 0; i < 5; ++i) {
+    const float *x = xSequence + (uint64_t)(i) * C;
     reference_core(x, w, state.data(), seq.ring_new[i], seq.y[i]);
     state = seq.ring_new[i];   // ring carries forward for the next dispatch
   }
@@ -430,7 +469,8 @@ static void sequence_reference(const float *x, const uint16_t *w,
 // y with tolerance.
 // ---------------------------------------------------------------------------
 struct SeqResult {
-  uint32_t total, ringMatch, ringNonmatch, yMatch, yNonfinite, yNonmatch, guardCorrupt;
+  uint32_t total, ringMatch, ringNonmatch, yMatch, yNonfinite, yNonmatch,
+           xPreserved, wPreserved, guardCorrupt;
   double maxRingErr, maxYErr;
 };
 
@@ -438,14 +478,26 @@ static SeqResult run_sequence(vk::Gpu &g, const vk::Pipeline &convPipe) {
   Layout l = allocate(g);
   guard::GuardedBuffer ys[5];
   for (int i = 0; i < 5; ++i) ys[i] = guard::make(g, yBytes(), "y");
+
+  // Distinct-token input sequence (M1): 5*C FP32, one C-sized token per
+  // dispatch; each token generated with a distinct PRNG seed so the five
+  // inputs are numerically distinct.
+  std::vector<float> xSequence = make_x_sequence();
+
   fill_fixture(l);
 
-  const float *x = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.x.payload));
+  // Seed the x buffer with token 0 (re-uploaded before dispatch 0).
+  std::memcpy(l.x.payload, xSequence.data(), (std::size_t)xBytes());
+
+  // BF16 weight snapshot BEFORE any GPU dispatch (M2): w is a read-only input.
+  std::vector<uint16_t> wSnapshot((std::size_t)(wBytes() / 2));
+  std::memcpy(wSnapshot.data(), l.w.payload, (std::size_t)wBytes());
+
   const uint16_t *w = reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload));
   const float *ring0p = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ring.payload));
   std::vector<float> ring0(ring0p, ring0p + ringBytes() / 4);
   SeqRef seq;
-  sequence_reference(x, w, ring0, seq);
+  sequence_reference(xSequence.data(), w, ring0, seq);
 
   // Push constants: x, w, ring SHARED across all 5 dispatches; per-dispatch y.
   ConvPush p[5];
@@ -466,13 +518,16 @@ static SeqResult run_sequence(vk::Gpu &g, const vk::Pipeline &convPipe) {
   const uint64_t nY = yBytes() / 4;         // C = 8192
   r.total = (uint32_t)(5u * (uint64_t)(C + nRing));   // 5*(C + 3C) = 163840
   r.ringMatch = r.ringNonmatch = r.yMatch = r.yNonfinite = r.yNonmatch = r.guardCorrupt = 0;
+  r.xPreserved = r.wPreserved = 0;
   r.maxRingErr = r.maxYErr = 0.0;
 
   uint32_t guardCorrupt = 0;
 
   for (int i = 0; i < 5; ++i) {
-    // Consecutive single-token dispatch; ring device address preserved across
-    // dispatches, each dispatch writes to its own y buffer.
+    // Distinct input: write the i-th token into the x payload before this
+    // dispatch. The ring allocation is persistent across dispatches (not
+    // re-uploaded); the GPU carries it forward.
+    std::memcpy(l.x.payload, xSequence.data() + (uint64_t)i * C, (std::size_t)xBytes());
     g.begin();
     g.dispatch(convPipe, p[i], GX, 1u, 1u);
     g.submit_wait();
@@ -481,9 +536,17 @@ static SeqResult run_sequence(vk::Gpu &g, const vk::Pipeline &convPipe) {
     auto *yp = reinterpret_cast<float *>(reinterpret_cast<char *>(ys[i].payload));
 
     // Exact ring comparison (bit-for-bit) against the CPU sequence reference.
-    if (0 != std::memcmp(ringp, seq.ring_new[i].data(),
+    if (0 == std::memcmp(ringp, seq.ring_new[i].data(),
                          (std::size_t)(nRing * sizeof(float))))
-      ++r.ringNonmatch; else ++r.ringMatch;
+      ++r.ringMatch; else ++r.ringNonmatch;
+
+    // Input/weight preservation (M2): after each dispatch x must still equal
+    // the uploaded token and w the pre-dispatch snapshot, both bit-for-bit.
+    if (0 == std::memcmp(l.x.payload, xSequence.data() + (uint64_t)i * C,
+                         (std::size_t)xBytes()))
+      ++r.xPreserved;
+    if (0 == std::memcmp(l.w.payload, wSnapshot.data(), (std::size_t)wBytes()))
+      ++r.wPreserved;
 
     // y output compared with the standard tolerance.
     for (uint64_t e = 0; e < nY; ++e) {
@@ -509,16 +572,17 @@ static SeqResult run_sequence(vk::Gpu &g, const vk::Pipeline &convPipe) {
   r.guardCorrupt = guardCorrupt;
 
   std::printf("ornith_gdn_conv[B]: ring5=%llu y5=%llu ringMatch=%llu ringNonmatch=%llu "
-              "yMatch=%llu yNonfinite=%llu yNonmatch=%llu guardCorrupt=%llu maxRingErr=%g "
-              "maxYErr=%g\n",
+              "yMatch=%llu yNonfinite=%llu yNonmatch=%llu xPreserved=%llu wPreserved=%llu "
+              "guardCorrupt=%llu maxRingErr=%g maxYErr=%g\n",
               (unsigned long long)(5u * (unsigned long long)nRing),
               (unsigned long long)(5u * (unsigned long long)nY),
               (unsigned long long)r.ringMatch, (unsigned long long)r.ringNonmatch,
               (unsigned long long)r.yMatch, (unsigned long long)r.yNonfinite,
-              (unsigned long long)r.yNonmatch, (unsigned long long)guardCorrupt,
+              (unsigned long long)r.yNonmatch, (unsigned long long)r.xPreserved,
+              (unsigned long long)r.wPreserved, (unsigned long long)guardCorrupt,
               r.maxRingErr, r.maxYErr);
 
-  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base);
+  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base); g.free(l.y.base);
   for (int i = 0; i < 5; ++i) g.free(ys[i].base);
   return r;
 }
@@ -564,7 +628,7 @@ int main(int argc, char **argv) {
   SeqResult rB = run_sequence(g, convPipe);
   bool okA = (rA.guardCorrupt == 0) && (rA.nonfinite == 0) && (rA.nonmatch == 0);
   bool okB = (rB.guardCorrupt == 0) && (rB.yNonfinite == 0) && (rB.yNonmatch == 0) &&
-             (rB.ringNonmatch == 0);
+             (rB.ringNonmatch == 0) && (rB.xPreserved == 5) && (rB.wPreserved == 5);
   std::printf("ornith_gdn_conv: Conv A %s  Conv B %s\n", okA ? "PASS" : "FAIL",
               okB ? "PASS" : "FAIL");
   std::printf("ornith_gdn_conv: %s\n", (okA && okB) ? "PASS" : "FAIL");
