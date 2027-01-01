@@ -6,7 +6,7 @@ no tensor values / no shards. Metadata-only by construction: the C++ reader
 Checkpoint::load_gguf_kv() walks the KV section and config_from_gguf() builds
 the native Config; neither reads tensor data nor materializes a shard.
 
-Writes three files:
+Writes four files:
   OUT_dummy.gguf   a valid Shifter GGUF (schema/profile/model_map, NO
                    general.architecture) so Checkpoint(path) constructs a
                    Checkpoint via the parse_header path and does NOT auto-load
@@ -166,14 +166,56 @@ def write_bad(path):
     print("wrote %s: bad-arch GGUF (rejected by config_from_gguf)" % path, file=sys.stderr)
 
 
+def write_meta_reject(path):
+    """Degenerate qwen35moe.* fixture for parser-guard regression coverage.
+
+      * full_attention_interval = 0  -> parser interval guard (interval > 0) leaves
+        fullAttention empty (no invented default schedule).
+      * nextn_predict_layers = 42 > block_count = 41 -> unsigned underflow of
+        k.layers (= 41 - 42). Documents the safe degenerate output, not a crash.
+    """
+    f = open(path, "wb")
+    entries = []
+    def kv(key, kind, value):
+        entries.append((key, kind, value))
+    kv("general.architecture", STR, "qwen35moe")
+    kv("general.alignment", U32, 32)
+    kv("qwen35moe.block_count", U32, 41)
+    kv("qwen35moe.nextn_predict_layers", U32, 42)
+    kv("qwen35moe.embedding_length", U32, 2048)
+    kv("qwen35moe.attention.head_count", U32, 16)
+    kv("qwen35moe.attention.head_count_kv", U32, 2)
+    kv("qwen35moe.attention.key_length", U32, 256)
+    kv("qwen35moe.expert_count", U32, 256)
+    kv("qwen35moe.expert_used_count", U32, 8)
+    kv("qwen35moe.expert_feed_forward_length", U32, 512)
+    kv("qwen35moe.expert_shared_feed_forward_length", U32, 512)
+    kv("qwen35moe.attention.layer_norm_rms_epsilon", F32, 1e-5)
+    kv("qwen35moe.rope.dimension_count", U32, 64)
+    kv("qwen35moe.rope.freq_base", F64, 1e7)
+    kv("qwen35moe.ssm.group_count", U32, 16)
+    kv("qwen35moe.ssm.time_step_rank", U32, 32)
+    kv("qwen35moe.ssm.state_size", U32, 128)
+    kv("qwen35moe.ssm.inner_size", U32, 4096)
+    kv("qwen35moe.ssm.conv_kernel", U32, 4)
+    kv("qwen35moe.full_attention_interval", U32, 0)
+    put_header(f, 0, len(entries))
+    for key, kind, value in entries:
+        put_kv(f, key, kind, value)
+    f.close()
+    print("wrote %s: degenerate qwen35moe.* fixture (interval 0, nextn > block_count)"
+          % path, file=sys.stderr)
+
+
 def main():
-    if len(sys.argv) != 4:
-        print("usage: pack_qwen35moe_meta.py OUT_dummy.gguf OUT_meta.gguf OUT_bad.gguf",
-              file=sys.stderr)
+    if len(sys.argv) != 5:
+        print("usage: pack_qwen35moe_meta.py OUT_dummy.gguf OUT_meta.gguf "
+              "OUT_bad.gguf OUT_reject.gguf", file=sys.stderr)
         return 2
     write_dummy(sys.argv[1])
     write_meta(sys.argv[2])
     write_bad(sys.argv[3])
+    write_meta_reject(sys.argv[4])
     return 0
 
 
