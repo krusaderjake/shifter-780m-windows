@@ -259,6 +259,19 @@ target_include_directories(ornith_gdn_recurrence_test PRIVATE ${CMAKE_SOURCE_DIR
 if(MSVC)
   target_compile_options(ornith_gdn_recurrence_test PRIVATE /W3)
 endif()
+# ornith_gdn_conv_test: standalone numerical test for the single-token causal
+# depthwise convolution kernel src/shaders/gdn_conv.comp (Conv A). Test + vk.cpp,
+# links -lvulkan. Runs the compiled SPIR-V pipeline on the genuine AMD Radeon 780M
+# and compares GPU ring_new + output against an independent double-precision CPU
+# reference that consumes the SAME BF16 input words; acceptance
+# abs(actual-expected) <= 2e-5 + 2e-4*abs(expected), zero non-finite, zero guard
+# corruption. Single dispatch gx=64, spec {}. exit 0 on full match.
+add_executable(ornith_gdn_conv_test tests/ornith_gdn_conv_test.cpp src/vk.cpp)
+target_link_libraries(ornith_gdn_conv_test PRIVATE Vulkan::Vulkan)
+target_include_directories(ornith_gdn_conv_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(ornith_gdn_conv_test PRIVATE /W3)
+endif()
 # gpu_shi3_smoke_test: native Windows Vulkan SHI3-G8 mat-vec smoke test (Phase 3B.3B.2).
 # test + vk.cpp, links -lvulkan. Decodes genuine SHI3-G8 packed weights on the
 # AMD Radeon 780M via a compiled SPIR-V pipeline (shi3_g8.comp) and verifies the

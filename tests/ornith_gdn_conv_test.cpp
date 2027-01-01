@@ -1,0 +1,424 @@
+// GDN single-token causal depthwise convolution (gdn_conv.comp) numerical test.
+// Phase 3B.4E.2C.1E — Analytical GDN Conv A numerical verification: verifies the
+// single-timestep convolution kernel on the genuine AMD Radeon 780M.
+//
+//   Causal depthwise conv (kernel 4) + SiLU + Q/K L2 norm, one token. One wave32
+//   per 128-channel head (64 WGs); each lane owns 4 contiguous channels (vec4)
+//   and reduces Q/K L2 norm via subgroupAdd with zero LDS and zero barriers.
+//
+// Shader contract (src/shaders/gdn_conv.comp, NOT modified):
+//   C=8192, qkHeads=16, dk=128, T=1; dispatch gx=64, local_size_x=32.
+//   Buffers: x 8192 FP32, w 4*C BF16 words, ring 3*C FP32, y 8192 FP32.
+//   Weight decode: single uvec2/tap. w0..w3 each read bf16x4(V2U(p.w + {0,C*2,C*4,C*6}).v[c4])
+//   = one uvec2 (8 bytes / 4 BF16 words) at word index c4*4 + {0,C,2C,3C};
+//   decode (d0,d1,d2,d3) = low16/high16 of the two uints in the uvec2.
+//   u[k] = w0[k]*h0[k] + w1[k]*h1[k] + w2[k]*h2[k] + w3[k]*xc[k]  (k=0..3).
+//   ring update: ring[c4]=h1, ring[C4+c4]=h2, ring[2C4+c4]=xc (C4=C/4=2048).
+//   o = SiLU(u); norm when head<2*qkHeads: t=sum subgroup(o^2); sc=invqrt(t+eps);
+//   head<qkHeads => sc*=invqrt(dk). y[c4]=o.
+//
+// CPU reference in double precision consumes the SAME BF16 words the kernel
+// reads; expected ring_new + y computed BEFORE the GPU dispatch. Acceptance
+// abs(actual-expected) <= 2e-5 + 2e-4*abs(expected), zero non-finite, zero
+// out-of-tolerance, zero guard corruption. Each run in an independent OS
+// process; spirv-val --target-env vulkan1.3 exit 0.
+
+#include "vk.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+// Real memory-guard convention (same as ornith_gdn_recurrence_test). A guarded
+// buffer wraps the payload so the shader still sees only the payload device
+// address, with 256-byte sentinel guards on both sides.
+namespace guard {
+constexpr uint64_t GUARD_BYTES = 256u;
+constexpr uint8_t kPrefixSentinel = 0xAAu;
+constexpr uint8_t kSuffixSentinel = 0x55u;
+
+struct GuardedBuffer {
+  vk::Buffer base;
+  uint64_t payloadBytes = 0;
+  uint8_t *payload = nullptr;
+  uint64_t device = 0;
+};
+
+static GuardedBuffer make(vk::Gpu &g, uint64_t payload, const char *what) {
+  GuardedBuffer gb{};
+  gb.payloadBytes = payload;
+  gb.base = g.alloc_host(guard::GUARD_BYTES + payload + guard::GUARD_BYTES, what);
+  gb.device = gb.base.address + guard::GUARD_BYTES;
+  gb.payload = reinterpret_cast<uint8_t *>(gb.base.map) + guard::GUARD_BYTES;
+  std::memset(reinterpret_cast<char *>(gb.payload), 0, payload);
+  std::memset(reinterpret_cast<char *>(gb.payload) - guard::GUARD_BYTES,
+              guard::kPrefixSentinel, guard::GUARD_BYTES);
+  std::memset(reinterpret_cast<char *>(gb.payload) + payload,
+              guard::kSuffixSentinel, guard::GUARD_BYTES);
+  return gb;
+}
+}  // namespace guard
+
+static uint64_t verify_guards(const guard::GuardedBuffer &gb, uint32_t &pCorrupt,
+                              uint32_t &sCorrupt) {
+  pCorrupt = 0; sCorrupt = 0;
+  uint64_t checked = 0;
+  const char *prefix = reinterpret_cast<char *>(gb.payload) - guard::GUARD_BYTES;
+  const char *suffix = reinterpret_cast<char *>(gb.payload) + gb.payloadBytes;
+  for (uint64_t i = 0; i < guard::GUARD_BYTES; ++i) {
+    if ((uint8_t)prefix[i] != guard::kPrefixSentinel) ++pCorrupt;
+    if ((uint8_t)suffix[i] != guard::kSuffixSentinel) ++sCorrupt;
+    ++checked; ++checked;
+  }
+  return checked;
+}
+
+// ConvPush ABI — must match src/shaders/gdn_conv.comp push layout exactly.
+//   uint64_t x, w, ring, y;  uint C, qkHeads, dk;  float eps.
+// sizeof = 48; scalar-block offsets agree (declared in shader order).
+struct ConvPush {
+  uint64_t x, w, ring, y;   // 4 * 8 = 32
+  uint32_t C, qkHeads, dk;  // 3 * 4 = 12
+  float eps;                // 4
+};
+static_assert(sizeof(ConvPush) == 48, "ConvPush ABI must be 48 bytes");
+static_assert(offsetof(ConvPush, x) == 0, "x @0");
+static_assert(offsetof(ConvPush, w) == 8, "w @8");
+static_assert(offsetof(ConvPush, ring) == 16, "ring @16");
+static_assert(offsetof(ConvPush, y) == 24, "y @24");
+static_assert(offsetof(ConvPush, C) == 32, "C @32");
+static_assert(offsetof(ConvPush, qkHeads) == 36, "qkHeads @36");
+static_assert(offsetof(ConvPush, dk) == 40, "dk @40");
+static_assert(offsetof(ConvPush, eps) == 44, "eps @44");
+
+// ---------------------------------------------------------------------------
+// Geometry (matches the shader contract).
+// ---------------------------------------------------------------------------
+constexpr uint32_t C = 8192u;        // channels
+constexpr uint32_t QK_HEADS = 16u;   // qkHeads
+constexpr uint32_t DK = 128u;        // dk
+constexpr uint32_t GX = 64u;         // workgroups (gx)
+constexpr uint32_t EPS = 0;          // placeholder (eps value below)
+constexpr double EPS_D = 1e-6;       // synthetic eps used by the kernel
+constexpr uint32_t C4 = C >> 2;      // C/4 = 2048 (shader: p.C >> 2)
+
+// Buffer payload byte sizes.
+//   x   : C   FP32                       = C*4
+//   w   : 4*C BF16 words                 = 4*C*2
+//   ring: 3*C FP32                       = 3*C*4
+//   y   : C   FP32                       = C*4
+static uint64_t xBytes() { return (uint64_t)C * 4; }
+static uint64_t wBytes() { return (uint64_t)4 * C * 2; }
+static uint64_t ringBytes() { return (uint64_t)3 * C * 4; }
+static uint64_t yBytes() { return (uint64_t)C * 4; }
+
+struct Layout {
+  guard::GuardedBuffer x, w, ring, y;
+};
+
+static Layout allocate(vk::Gpu &g) {
+  Layout l{};
+  l.x = guard::make(g, xBytes(), "x");
+  l.w = guard::make(g, wBytes(), "w");
+  l.ring = guard::make(g, ringBytes(), "ring");
+  l.y = guard::make(g, yBytes(), "y");
+  return l;
+}
+
+// ---------------------------------------------------------------------------
+// BF16 decode (matches glslsl bf16x4). A uint16 BF16 mantissa -> FP32.
+// uvec2 (8 bytes / 4 BF16 words) decodes to (low16(s.x), high16(s.x),
+// low16(s.y), high16(s.y)); the four BF16 words at [b, b+4) are (d0,d1,d2,d3).
+// ---------------------------------------------------------------------------
+static float bf16_to_f(uint16_t w) {
+  uint32_t bits = (uint32_t)(w & 0xFFFFu) << 16;
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+static void decode_w(const uint16_t *w, uint32_t base, float *out) {
+  // base: bf16-word index of the first of the 4 words.
+  uint32_t b = base;
+  uint32_t u0 = (uint32_t)(w[b] & 0xFFFFu) | ((uint32_t)(w[b + 1u] & 0xFFFFu) << 16);
+  uint32_t u1 = (uint32_t)(w[b + 2u] & 0xFFFFu) | ((uint32_t)(w[b + 3u] & 0xFFFFu) << 16);
+  out[0] = bf16_to_f((uint16_t)(u0 & 0xFFFFu));
+  out[1] = bf16_to_f((uint16_t)((u0 >> 16) & 0xFFFFu));
+  out[2] = bf16_to_f((uint16_t)(u1 & 0xFFFFu));
+  out[3] = bf16_to_f((uint16_t)((u1 >> 16) & 0xFFFFu));
+}
+
+// ---------------------------------------------------------------------------
+// CPU reference (double-precision accumulation). Reads the SAME BF16 words the
+// kernel reads from the w buffer, plus the immutable initial ring + x. Computes
+// the expected updated ring_new and output y BEFORE the GPU dispatch.
+//
+// Per workgroup head (0..63), lane (0..31): c4 = head*32 + lane.
+//   h0=ring_F4[c4], h1=ring_F4[C4+c4], h2=ring_F4[2C4+c4], xc=x_F4[c4]
+//   w0..w3 = bf16 decode at words (c4*4 + {0,C,2C,3C})
+//   u[k] = w0[k]*h0[k] + w1[k]*h1[k] + w2[k]*h2[k] + w3[k]*xc[k]
+//   o = SiLU(u); norm when head<2*QK: t=sum_{32 lanes,4 comps} o^2,
+//     sc=invqrt(t+eps); head<QK => sc*=invqrt(DK); o*=sc.
+//   ring_new[c4]=h1, ring_new[C4+c4]=h2, ring_new[2C4+c4]=xc ; y_F4[c4]=o.
+// ---------------------------------------------------------------------------
+struct ConvRef {
+  std::vector<float> ring_new;  // expected updated ring (3*C FP32)
+  std::vector<float> y;         // expected output (C FP32)
+};
+
+static double silu(double x) { return x / (1.0 + std::exp(-x)); }
+
+static void reference(const Layout &l, ConvRef &ref) {
+  const float *x = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.x.payload));
+  const uint16_t *w = reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload));
+  const float *ring = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ring.payload));
+
+  const uint64_t nRing = ringBytes() / 4;   // 3*C = 24576 vec4 -> FP32 count
+  const uint64_t nY = yBytes() / 4;         // C = 8192 vec4 -> FP32 count
+  ref.ring_new.assign(nRing, 0.0f);
+  ref.y.assign(nY, 0.0f);
+
+  const uint64_t C4u = (uint64_t)C4;
+
+  // Workgroup by workgroup: compute all 32 lanes' SiLU o, sum the subgroup dot
+  // for the L2 norm, then normalize and finalize.
+  for (uint32_t head = 0; head < GX; ++head) {
+    // Pre-norm o per lane: o[lane][k]
+    double o[32][4];
+    double h0[32][4], h1[32][4], h2[32][4], xc[32][4];
+    for (uint32_t lane = 0; lane < 32u; ++lane) {
+      const uint32_t c4 = head * 32u + lane;
+      const uint64_t c4u = (uint64_t)c4;
+      // ring vec4 read (F4 buffer): index c4, C4+c4, 2C4+c4
+      const float *r0 = ring + c4u * 4;
+      const float *r1 = ring + (C4u + c4u) * 4;
+      const float *r2 = ring + (2u * C4u + c4u) * 4;
+      const float *xcv = x + c4u * 4;
+      for (uint32_t k = 0; k < 4u; ++k) {
+        h0[lane][k] = double(r0[k]);
+        h1[lane][k] = double(r1[k]);
+        h2[lane][k] = double(r2[k]);
+        xc[lane][k] = double(xcv[k]);
+      }
+      // w0..w3 bf16 decode at word (c4*4 + {0,C,2C,3C})
+      float w0v[4], w1v[4], w2v[4], w3v[4];
+      decode_w(w, (uint32_t)(c4u * 4), w0v);
+      decode_w(w, (uint32_t)(c4u * 4 + C), w1v);
+      decode_w(w, (uint32_t)(c4u * 4 + 2u * C), w2v);
+      decode_w(w, (uint32_t)(c4u * 4 + 3u * C), w3v);
+      for (uint32_t k = 0; k < 4u; ++k) {
+        const double u = w0v[k] * h0[lane][k] + w1v[k] * h1[lane][k]
+            + w2v[k] * h2[lane][k] + w3v[k] * xc[lane][k];
+        o[lane][k] = silu(u);
+      }
+    }
+
+    // L2 norm over the 128-channel head (32 lanes x 4 comps).
+    double sc = 1.0;
+    if ((int)head < 2 * QK_HEADS) {
+      double t = 0.0;
+      for (uint32_t lane = 0; lane < 32u; ++lane)
+        for (uint32_t k = 0; k < 4u; ++k)
+          t += o[lane][k] * o[lane][k];
+      sc = 1.0 / std::sqrt(t + EPS_D);
+      if ((int)head < QK_HEADS) sc *= 1.0 / std::sqrt((double)DK);
+    }
+    for (uint32_t lane = 0; lane < 32u; ++lane)
+      for (uint32_t k = 0; k < 4u; ++k)
+        o[lane][k] *= sc;
+
+    // Finalize y + ring update.
+    for (uint32_t lane = 0; lane < 32u; ++lane) {
+      const uint32_t c4 = head * 32u + lane;
+      const uint64_t c4u = (uint64_t)c4;
+      float *yv = ref.y.data() + c4u * 4;
+      for (uint32_t k = 0; k < 4u; ++k) yv[k] = (float)o[lane][k];
+      // ring_new: c4 <- h1, C4+c4 <- h2, 2C4+c4 <- xc
+      float *r0 = ref.ring_new.data() + c4u * 4;
+      float *r1 = ref.ring_new.data() + (C4u + c4u) * 4;
+      float *r2 = ref.ring_new.data() + (2u * C4u + c4u) * 4;
+      for (uint32_t k = 0; k < 4u; ++k) {
+        r0[k] = (float)h1[lane][k];
+        r1[k] = (float)h2[lane][k];
+        r2[k] = (float)xc[lane][k];
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fixture: deterministic, numerically well-conditioned signed-uniform inputs.
+// x, ring: bounded nonzero FP32. w: BF16 words decoded to bounded weights.
+// y cleared (GPU writes it).
+// ---------------------------------------------------------------------------
+static void fill_fixture(const Layout &l) {
+  auto *x = reinterpret_cast<float *>(reinterpret_cast<char *>(l.x.payload));
+  auto *ring = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload));
+  auto *w = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.w.payload));
+  std::memset(reinterpret_cast<char *>(l.y.payload), 0, (std::size_t)l.y.payloadBytes);
+
+  // Signed-uniform: uint -> int scaled to ~(-1,1).
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  // Round to BF16 so the decoded value is bit-identical to what the kernel reads.
+  // BF16 mantissa = high 16 bits of the FP32 (round toward zero truncation).
+  auto round_bf16 = [](float f) -> uint16_t {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(f));
+    return (uint16_t)((bits >> 16) & 0xFFFFu);
+  };
+
+  std::mt19937 rx(0x11111111u), rring(0x22222222u), rw(0x33333333u);
+  for (uint64_t i = 0; i < xBytes() / 4; ++i) x[i] = 0.2f * (float)uni(rx);
+  for (uint64_t i = 0; i < ringBytes() / 4; ++i) ring[i] = 0.2f * (float)uni(rring);
+  // w: 4*C bf16 words. Each decoded group is bounded ~(-1,1) after bf16 rounding.
+  for (uint64_t i = 0; i < wBytes() / 2; ++i) {
+    float fv = 0.15f * (float)uni(rw);
+    w[i] = round_bf16(fv);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance: abs(got - expected) <= 2e-5 + 2e-4*abs(expected).
+// ---------------------------------------------------------------------------
+static bool within_tol(double got, double exp) {
+  double tol = 2e-5 + 2e-4 * std::abs(exp);
+  return std::abs(got - exp) <= tol;
+}
+
+// ---------------------------------------------------------------------------
+// Run one dispatch on the genuine 780M, compare ring_new + y against reference.
+// ---------------------------------------------------------------------------
+struct RunResult {
+  uint32_t total;
+  uint32_t matched, nonfinite, nonmatch, guardCorrupt;
+  double maxErr, maxRingErr, maxYErr;
+};
+
+static RunResult run_once(vk::Gpu &g, const vk::Pipeline &convPipe) {
+  Layout l = allocate(g);
+  fill_fixture(l);
+
+  // CPU reference computed BEFORE the GPU dispatch.
+  ConvRef ref;
+  reference(l, ref);
+
+  ConvPush p{};
+  p.x = l.x.device;
+  p.w = l.w.device;
+  p.ring = l.ring.device;
+  p.y = l.y.device;
+  p.C = C;
+  p.qkHeads = QK_HEADS;
+  p.dk = DK;
+  p.eps = (float)EPS_D;
+
+  // Dispatch gdn_conv: gx = 64 workgroups, gy=gz=1. spec {}.
+  g.begin();
+  g.dispatch(convPipe, p, GX, 1u, 1u);
+  g.submit_wait();
+
+  auto *ringp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload));
+  auto *yp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.y.payload));
+  const uint64_t nRing = ringBytes() / 4;
+  const uint64_t nY = yBytes() / 4;
+
+  uint32_t guardCorrupt = 0;
+  uint64_t gChecked = 0;
+  uint32_t pC = 0, sC = 0;
+  gChecked += verify_guards(l.ring, pC, sC);  guardCorrupt += pC + sC;
+  gChecked += verify_guards(l.x, pC, sC);    guardCorrupt += pC + sC;
+  gChecked += verify_guards(l.w, pC, sC);    guardCorrupt += pC + sC;
+  gChecked += verify_guards(l.y, pC, sC);    guardCorrupt += pC + sC;
+
+  RunResult r{};
+  r.total = (uint32_t)(nRing + nY);
+  r.matched = r.nonfinite = r.nonmatch = r.guardCorrupt = 0;
+  r.maxErr = r.maxRingErr = r.maxYErr = 0.0;
+
+  for (uint64_t e = 0; e < nRing; ++e) {
+    double got = ringp[e];
+    double exp = ref.ring_new[e];
+    if (!std::isfinite(got)) {
+      ++r.nonfinite;
+    } else {
+      double diff = std::abs(got - exp);
+      if (diff > r.maxErr) r.maxErr = diff;
+      if (diff > r.maxRingErr) r.maxRingErr = diff;
+      if (!within_tol(got, exp)) ++r.nonmatch; else ++r.matched;
+    }
+  }
+  for (uint64_t e = 0; e < nY; ++e) {
+    double got = yp[e];
+    double exp = ref.y[e];
+    if (!std::isfinite(got)) {
+      ++r.nonfinite;
+    } else {
+      double diff = std::abs(got - exp);
+      if (diff > r.maxErr) r.maxErr = diff;
+      if (diff > r.maxYErr) r.maxYErr = diff;
+      if (!within_tol(got, exp)) ++r.nonmatch; else ++r.matched;
+    }
+  }
+  r.guardCorrupt = guardCorrupt;
+
+  std::printf("ornith_gdn_conv: ring=%llu y=%llu  matched(<=tol)=%u nonfinite=%u "
+              "nonmatch=%u guardCorrupt=%u gChecked=%llu maxRingErr=%g maxYErr=%g maxErr=%g\n",
+              (unsigned long long)nRing, (unsigned long long)nY, r.matched, r.nonfinite,
+              r.nonmatch, guardCorrupt, (unsigned long long)gChecked, r.maxRingErr,
+              r.maxYErr, r.maxErr);
+
+  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base); g.free(l.y.base);
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// main: enumerate 780M, build gdn_conv pipeline, run, verify, exit 0/1.
+// ---------------------------------------------------------------------------
+int main(int argc, char **argv) {
+  const std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
+  const std::filesystem::path spvDir = (argc > 1 && argv[1] && argv[1][0])
+                                              ? std::filesystem::path(argv[1])
+                                              : (exeDir / "spv");
+
+  auto inv = vk::enumerate_vulkan_devices();
+  std::puts("ornith_gdn_conv: enumerating physical devices:");
+  uint32_t idx780m = UINT32_MAX;
+  for (uint32_t i = 0; i < inv.devices.size(); ++i) {
+    vk::DeviceCaps c;
+    vk::gather_device_caps(inv.devices[i], c);
+    std::printf("  [%u] %s  vendor=0x%04x  driver=%d  type=%d\n", i, c.name.c_str(),
+                c.vendorID, static_cast<int>(c.driverType), static_cast<int>(c.deviceType));
+    if (c.name.find("780M") != std::string::npos && idx780m == UINT32_MAX) idx780m = i;
+  }
+  if (idx780m == UINT32_MAX) {
+    std::fprintf(stderr, "ornith_gdn_conv: ERROR: no AMD Radeon 780M enumerated\n");
+    return 2;
+  }
+
+  vk::Gpu g(false, "780m");
+  const std::string name = g.info().name;
+  std::printf("ornith_gdn_conv: selected device = %s\n", name.c_str());
+  if (name.find("780M") == std::string::npos) {
+    std::fprintf(stderr, "ornith_gdn_conv: ERROR: selected device is not the 780M\n");
+    return 2;
+  }
+
+  const std::vector<uint32_t> spec{};   // no specialization for gdn_conv
+  const auto convPipe = g.pipeline(spvDir / "gdn_conv.spv", sizeof(ConvPush), spec);
+  if (convPipe.pipeline == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "ornith_gdn_conv: ERROR: pipeline creation failed\n");
+    return 2;
+  }
+
+  RunResult r = run_once(g, convPipe);
+  bool ok = (r.guardCorrupt == 0) && (r.nonfinite == 0) && (r.nonmatch == 0);
+  std::printf("ornith_gdn_conv: %s\n", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
