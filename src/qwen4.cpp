@@ -2,6 +2,7 @@
 // SSD-backed PLE n-gram embeddings + built-in QSA/HC MTP) on Vulkan.
 #include "model.hpp"
 #include "fa_route.hpp"
+#include "fa_lowmem_dispatch.hpp"
 #include "gdn_split.hpp"
 #include "ggml_ref.hpp"
 
@@ -1403,11 +1404,15 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       // Low-memory dense single-pass dense (T, NH, 1) dispatch: one workgroup
       // per query token (x) and query head (y), 128 threads per workgroup.
       // Uses the same 80-byte FaPush ABI as the split-K path; part defaults to
-      // 0 (single-pass, no partial accumulation).
-      FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
-      gpu_.dispatch(pipe_["attn_fa_lowmem"], fa, denseT, c.heads);
-      gpu_.barrier();
+      // 0 (single-pass, no partial accumulation). The shared helper records the
+      // dispatch + compute barrier exactly as the production caller.
+      eng::record_fa_lowmem(
+          gpu_,
+          pipe_["attn_fa_lowmem"],
+          eng::FaLowmemArgs{
+              R("qh"), kc, vc, gateBase, R("attn_o"),
+              c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW
+          });
     } else if (!gpu_.info().cooperativeMatrix) {
       // RDNA2: Wave32 FP32-FMA FlashAttention (attn_fa_rdna2, BM=16, BN=64).
       // fa_splits splits short chunks over 64-key blocks; full denseT=2051 runs

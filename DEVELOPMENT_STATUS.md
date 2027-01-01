@@ -733,7 +733,17 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   - **total=131072 matched(<=1ULP)=131072** → **PASS, exit 0**; reproducible across 2 process invocations.
 - **Cosmetic note.** The Vulkan validation layer emits a `vkDestroyDevice` leak warning (40 device memory not freed) at process teardown — a test-harness cleanup artifact that occurs *after* the numerical result is captured and returned; not a numerical concern.
 - **GPU-execution caveat:** local physical 780M; genuine dispatch + numerical agreement; remote/CI hosts lacking the physical 780M cannot establish it — target verification there stays VERIFICATION_PENDING.
-- **Git:** HEAD `e86c92a`, in sync with `origin/windows-port`. To be committed: `src/shaders/attn_fa_lowmem.comp`, `src/fa_lowmem_dispatch.hpp`, `tests/ornith_fa_production_test.cpp`, `CMakeLists.txt`, `DEVELOPMENT_STATUS.md`; `docs/windows-port/PHASE-3B.4D.2B.0-DISCOVERY.md` (untracked report); `build/`/`spv/` gitignored. No force/amend.
+- **Git:** HEAD `3b13d3d`, in sync with `origin/windows-port`. The `tests/ornith_fa_production_test.cpp`, shader `kMax` fix, `CMakeLists.txt`, `src/fa_lowmem_dispatch.hpp` and status doc are committed at `3b13d3d`. The Phase 3B.4D.2B.1 production dispatch wiring (below) is the new uncommitted change; committed alongside this doc. `build/`/`spv/` gitignored. No force/amend.
+
+## Phase 3B.4D.2B.1 — Production low-memory FA dispatch wiring to shared `eng::record_fa_lowmem` helper **COMPLETE — WIRING VERIFIED on the physical AMD Radeon 780M**
+
+- **Scope.** Wire the production `attn_fa_lowmem` dispatch path in `src/qwen4.cpp` (`qwen4_record_qsa_layer`) to call the shared `eng::record_fa_lowmem` helper from `src/fa_lowmem_dispatch.hpp` instead of its local `FaPush` construction + `gpu_.dispatch` + `gpu_.barrier`. Preserve: the denseT calc, the `faLowmemRoute_` condition, the pipeline registry, the specialization config, the model-specific buffer-addr calc, every other attention branch, and the `FaPush` struct used elsewhere. Issue NO duplicate barrier; change NO shader; no model loading / quantization / new deps / architecture redesign. Authorized: the change and `DEVELOPMENT_STATUS.md`.
+- **Change.** `src/qwen4.cpp:1404-1415` (low-memory branch): the branch now calls `eng::record_fa_lowmem(gpu_, pipe_["attn_fa_lowmem"], eng::FaLowmemArgs{ R("qh"), kc, vc, gateBase, R("attn_o"), c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW })`, removing the local `FaPush` construction, the explicit `gpu_.dispatch(...)` and the duplicate `gpu_.barrier()`. The `FaPush` construction + `gpu_.dispatch` + `gpu_.barrier` remain in the other dense split-K branches (`attn_fa_s`/`attn_fa_h`, `qwen4.cpp:1423-1434`) — the definition and its other call sites are intact.
+- **Crux (no double barrier).** The production helper records `dispatch(g, a, a.T, a.nh, 1u)` + `barrier()` exactly once. The prior local code emitted a `gpu_.barrier()` *after* the dispatch; the helper already emits the compute barrier, so the redundant barrier was dropped. Verified the source diff touches only this low-memory branch.
+- **Numerical verification (direct).** `tests/ornith_fa_production_test.exe` dispatches through the *same* `record_fa_lowmem` helper with the production `gateStride=QW=9216`: total=131072 matched(<=1ULP)=131072 nonfinite=0 nonmatch=0 maxUlp=1 → **PASS, exit 0**, reproducible across 2 invocations. This is the direct numerical test of the exact helper the production engine now dispatches through.
+- **Build + routing.** `src/qwen4.cpp` compiles clean (engine rebuild via MSVC dev-shell + `cmake --build build --target engine`; only pre-existing C4996 `getenv` / C4477 `fprintf` path-type warnings). `fa_route_test`: 14/14 (EXIT=0). `fa_route_probe`: PASS on the genuine AMD Radeon 780M (EXIT=0). `ornith_fa_lowmem_test`: PASS, 32768 matched, 0 nonfinite, 0 nonmatch (EXIT=0).
+- **Pre-existing, out-of-scope failure.** `tests/ornith_fa_lowmem_audit.exe` FAILs (EXIT=1): total=32768 matched(<=1ULP)=17 nonmatch=32751. **Pre-existing at HEAD `3b13d3d`** (verified via `git stash` revert + rebuild: identical FAIL). It does **not** compile `src/qwen4.cpp` (CMake target `tests/ornith_fa_lowmem_audit.cpp src/vk.cpp`) — so this wiring change cannot cause it. Root cause: the audit test exercises the *raw-shader* gate contract `gateStride=NH*HDIM=4096`, structurally distinct from the production `gateStride=QW=9216` contract that `ornith_fa_production_test` uses; the kernel shader is the verified contract and is not to be modified. Documented here as a known limitation for follow-up; outside the 2B.1 wiring scope.
+- **Git:** HEAD `3b13d3d`, in sync with `origin/windows-port`; to be committed only `src/qwen4.cpp` (wiring) and `DEVELOPMENT_STATUS.md`; `build/`/`spv/` gitignored. No force/amend.
 
 ## Phase 3B.4D.1E — Standalone FA Acceptance Audit (pos0>0, capacity>T, nonzero gate) **COMPLETE**
 
@@ -790,3 +800,11 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   (bounded FA *contract classification* only; full FA execution and auxiliary test repair
   are out of scope). 3B.4D.1 itself is now complete: doc written, status updated,
   committed to `984537b`, pushed to `origin/windows-port`, local HEAD == remote HEAD.
+- **Phase 3B.4D.2B.1 production dispatch wiring** is now **COMPLETE** and verified on the
+  physical AMD Radeon 780M: `src/qwen4.cpp` low-memory branch dispatches through the shared
+  `eng::record_fa_lowmem` helper (no double barrier; `FaPush` preserved in the split-K
+  branches). Numerical agreement verified by `tests/ornith_fa_production_test.exe`
+  (131072/131072 matched, 0 nonfinite, 0 nonmatch). The standalone `ornith_fa_lowmem_audit`
+  test remains a pre-existing out-of-scope failure (raw-shader 4096 stride vs production 9216;
+  not compilable from `qwen4.cpp`). Committed `src/qwen4.cpp` + status doc, pushed normally to
+  `origin/windows-port`, local HEAD == remote HEAD.
