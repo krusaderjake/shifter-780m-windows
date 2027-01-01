@@ -54,6 +54,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <random>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -140,9 +141,20 @@ struct RecRef {
   std::vector<float> final_state; // final recurrent state (post-recurrence)
 };
 
+// ErrMode drives the CPU-only negative controls (Phase 3B.4E.2C.1C, M5): each
+// variant injects exactly one error so the *correct* GPU output is observed to
+// fall outside tolerance. None = correct reference.
+enum class ErrMode { None, Map, SwapAB, SwapQK, ZeroState };
+
 static void reference(const Layout &l, uint32_t h, uint32_t j, uint32_t T,
-                      const std::vector<float> &initState, RecRef &raw) {
-  const uint32_t kh = h / (V_HEADS / QK_HEADS);  // generic QWEN4=0
+                      const std::vector<float> &initState, RecRef &raw,
+                      ErrMode mode = ErrMode::None) {
+
+  // kh: grouped head mapping. Map → h % qkHeads (the injected error); otherwise
+  // generic QWEN4=0: kh = h / (vHeads/qkHeads) = h/2.
+  const uint32_t kh = (mode == ErrMode::Map)
+      ? (h % QK_HEADS)
+      : (h / (V_HEADS / QK_HEADS));
 
   const float *qkv = reinterpret_cast<const float *>(static_cast<char *>(l.qkv.map));
   const float *ab = reinterpret_cast<const float *>(static_cast<char *>(l.ab.map));
@@ -151,17 +163,26 @@ static void reference(const Layout &l, uint32_t h, uint32_t j, uint32_t T,
 
   // Immutable initial state vector for column j:
   //   S[e] = initState[h*16384 + e*128 + j]  (e = 0..127, the 128 p-rows).
+  // ZeroState → all zeros (the injected error).
   double S[VALUE];
   const uint64_t hBase = (uint64_t(h) * 16384);
   for (uint32_t e = 0; e < VALUE; ++e)
-    S[e] = double(initState[(uint64_t(hBase) + (uint64_t(e) * 128) + j)]);
+    S[e] = (mode == ErrMode::ZeroState)
+        ? 0.0
+        : double(initState[(uint64_t(hBase) + (uint64_t(e) * 128) + j)]);
 
   for (uint32_t t = 0; t < T; ++t) {
     const uint64_t qRow = (uint64_t(t) * C);
     const uint64_t abRow = (uint64_t(t) * AB_W);
 
-    const float a = ab[(uint64_t(abRow) + h)];
-    const float b = ab[(uint64_t(abRow) + V_HEADS + h)];
+    // SwapAB: alpha and beta inputs swapped (beta input read as alpha, and vice
+    // versa). Otherwise alpha = ab[abRow+h], beta = ab[abRow+vHeads+h].
+    const float a = (mode == ErrMode::SwapAB)
+        ? ab[(uint64_t(abRow) + V_HEADS + h)]
+        : ab[(uint64_t(abRow) + h)];
+    const float b = (mode == ErrMode::SwapAB)
+        ? ab[(uint64_t(abRow) + h)]
+        : ab[(uint64_t(abRow) + V_HEADS + h)];
     const float dtb_v = dtb[(uint64_t(h))];
 
     // Matches the rec_s4 shader (common.glsl):
@@ -176,22 +197,32 @@ static void reference(const Layout &l, uint32_t h, uint32_t j, uint32_t T,
     // S <- g*S (decay on the whole column).
     for (uint32_t e = 0; e < KEY; ++e)
       S[e] *= g;
-    // kv = <K2, S>, K2 at qkv[qRow + (qkHeads+kh)*128 + e].
+
+    // K2/K1 base indices. SwapQK exchanges the K1 (output) and K2 (state) base
+    // offsets so the reference reads the *other* projection buffer.
+    const uint64_t k2base = (mode == ErrMode::SwapQK)
+        ? (uint64_t(qRow) + kh * 128u)
+        : (uint64_t(qRow) + (QK_HEADS + kh) * 128u);
+    const uint64_t k1base = (mode == ErrMode::SwapQK)
+        ? (uint64_t(qRow) + (QK_HEADS + kh) * 128u)
+        : (uint64_t(qRow) + kh * 128u);
+
+    // kv = <K2, S>, K2 at qkv[k2base + e].
     double kv = 0.0;
     for (uint32_t e = 0; e < KEY; ++e)
-      kv += double(qkv[(uint64_t(qRow + (QK_HEADS + kh) * 128 + e))]) * double(S[e]);
+      kv += double(qkv[k2base + e]) * double(S[e]);
     // v at qkv[qRow + 2*qkHeads*128 + h*128 + j].
     double v = double(qkv[(uint64_t(qRow + 2u * QK_HEADS * 128 + h * 128 + j))]);
     // delta = (v - kv)*beta.
     double delta = (v - kv) * beta;
-    // S <- S + K2*delta, K2 at qkv[qRow + (qkHeads+kh)*128 + e].
+    // S <- S + K2*delta, K2 at qkv[k2base + e].
     for (uint32_t e = 0; e < KEY; ++e)
-      S[e] += double(qkv[(uint64_t(qRow + (QK_HEADS + kh) * 128 + e))]) * delta;
+      S[e] += double(qkv[k2base + e]) * delta;
 
-    // o = <K1, S>, K1 at qkv[qRow + kh*128 + e].
+    // o = <K1, S>, K1 at qkv[k1base + e].
     double o = 0.0;
     for (uint32_t e = 0; e < KEY; ++e)
-      o += double(qkv[(uint64_t(qRow + kh * 128 + e))]) * double(S[e]);
+      o += double(qkv[k1base + e]) * double(S[e]);
     raw.final_out[(uint64_t(t) * V_HEADS * 128 + uint64_t(h) * 128 + j)] = (float)o;
   }
 
@@ -277,6 +308,95 @@ static bool within_tol(double got, double exp) {
 }
 
 // ---------------------------------------------------------------------------
+// Fixture C inputs: deterministic nonuniform, numerically well-conditioned.
+//   Geometry: T=4, qkHeads=16, vHeads=32, keyDim=valueDim=128, C=8192,
+//   stateElements=32*128*128=524288, outputElements=T*vHeads*128=16384.
+//   Q/K offsets [0,2048)/[2048,4095); V [4096,8192).
+//   - Q(K1) and K(K2) : unit-L2 vectors, each differing; vary by (t, key head,
+//     dimension).
+//   - V : varies by (t, value head, j); small bounded nonzero.
+//   - alpha/beta : vary independently by (t, value head).
+//   - a_log/dt_bias : vary by value head, constant across timesteps.
+//   - initial recurrent state : bounded nonzero, varying by (h, row, column).
+//   Fixed-seed mt19937 streams + explicit deterministic sinusoids; fully
+//   reproducible. Every logical input element is filled exactly once.
+// ---------------------------------------------------------------------------
+static void fill_fixture_c(const Layout &l, uint32_t T, std::vector<float> &initState) {
+  auto *qkv = reinterpret_cast<float *>(static_cast<char *>(l.qkv.map));
+  auto *ab = reinterpret_cast<float *>(static_cast<char *>(l.ab.map));
+  auto *alog = reinterpret_cast<float *>(static_cast<char *>(l.alog.map));
+  auto *dtb = reinterpret_cast<float *>(static_cast<char *>(l.dtb.map));
+
+  // Signed-uniform helper: uint32 bit pattern reinterpreted as int32, scaled to
+  // ~(-1, 1). Deterministic; distinct fixed seeds per input stream.
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);  // modular shift; bit 31 wraps into sign
+    return (float)i / 2147483648.0f;
+  };
+
+  // Q (K1, rows [0,2048)) and K (K2, rows [2048,4095)): unit-L2, distinct.
+  std::mt19937 rngQ(0x11111111u), rngK(0x22222222u);
+  for (uint32_t t = 0; t < T; ++t) {
+    for (uint32_t kh = 0; kh < QK_HEADS; ++kh) {
+      float qb[KEY], kb[KEY];
+      for (uint32_t e = 0; e < KEY; ++e) {
+        qb[e] = uni(rngQ) * (1.0f + 0.03f * (float)t);  // per-token scale differs
+        kb[e] = uni(rngK) * (1.0f + 0.03f * (float)t);
+      }
+      double qn = 0.0, kn = 0.0;
+      for (uint32_t e = 0; e < KEY; ++e) {
+        qn += double(qb[e]) * qb[e];
+        kn += double(kb[e]) * kb[e];
+      }
+      qn = std::sqrt(qn);
+      kn = std::sqrt(kn);
+      for (uint32_t e = 0; e < KEY; ++e) {
+        qkv[uint64_t(t) * C + (uint64_t(kh) * 128u + e)] = qb[e] * (float)(1.0 / qn);  // K1 row kh*128+e
+        qkv[uint64_t(t) * C + (uint64_t(QK_HEADS + kh) * 128u + e)] = kb[e] * (float)(1.0 / kn); // K2
+      }
+    }
+  }
+
+  // V (rows [4096,8192)): varies by (t, value head, j); small bounded nonzero.
+  std::mt19937 rngV(0x33333333u);
+  for (uint32_t t = 0; t < T; ++t) {
+    for (uint32_t h = 0; h < V_HEADS; ++h) {
+      for (uint32_t j = 0; j < VALUE; ++j) {
+        float vd = uni(rngV);
+        vd = 0.1f * (0.5f + 0.5f * vd);  // (0, 0.1), nonzero
+        qkv[uint64_t(t) * C + 2u * QK_HEADS * 128u + (uint64_t(h) * 128u + j)] = vd;
+      }
+    }
+  }
+
+  // alpha (ab[h]) + beta (ab[vHeads+h)): vary independently by (t, value head).
+  for (uint32_t t = 0; t < T; ++t) {
+    for (uint32_t h = 0; h < V_HEADS; ++h) {
+      ab[uint64_t(t) * AB_W + h] = 0.2f * (float)(std::sin(0.31 * (int(t) + 1) + 0.17 * (int(h) + 1)));
+      ab[uint64_t(t) * AB_W + V_HEADS + h] = 1.5f * (float)(std::cos(0.23 * (int(t) + 1) + 0.11 * (int(h) + 1)));
+    }
+  }
+
+  // a_log[h], dt_bias[h): vary by value head, constant across timesteps.
+  for (uint32_t h = 0; h < V_HEADS; ++h) {
+    alog[h] = 0.10f * (float)(std::sin(0.40 * (int(h) + 1) + 0.05));
+    dtb[h] = 0.08f * (float)(std::cos(0.30 * (int(h) + 1) + 0.08));
+  }
+
+  // Initial recurrent state: bounded nonzero, varying by (h, row, column).
+  std::mt19937 rngInit(0x44444444u);
+  const uint64_t stateSize = (uint64_t)V_HEADS * 128u * 128u;
+  for (uint64_t p = 0; p < stateSize; ++p) {
+    float v = uni(rngInit);
+    initState[p] = 0.05f * v;  // bounded +/-0.05
+  }
+  std::memcpy(static_cast<char *>(l.stateIn.map), reinterpret_cast<const float *>(initState.data()),
+              sizeof(float) * stateSize);
+  std::memset(static_cast<char *>(l.stateOut.map), 0, sizeof(float) * stateSize);
+}
+
+// ---------------------------------------------------------------------------
 // Run one dispatch: dispatch rec_s4 on the genuine 780M, compare output(4096) +
 // state(524288) + guard against the CPU reference. T and the immutable initial
 // state (zero, or a previous dispatch's SOut) are supplied by the caller.
@@ -286,14 +406,16 @@ struct RunResult {
   std::vector<float> out;      // GPU output (T * vHeads * 128)
   std::vector<float> state;    // GPU stateOut (vHeads * 128 * 128)
   uint32_t matched, nonfinite, nonmatch, guardCorrupt;
-  double maxErr;
+  double maxErr, maxOutErr, maxStateErr;
 };
 
+using FillerFn = void (*)(const Layout &, uint32_t, std::vector<float> &);
+
 static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
-                          const std::vector<float> &initialState) {
+                          const std::vector<float> &initialState, FillerFn fill = fill_fixture) {
   Layout l = allocate(g, T);
   std::vector<float> initCopy = initialState;
-  fill_fixture(l, T, initCopy);
+  fill(l, T, initCopy);
 
   // CPU reference computed BEFORE the GPU dispatch, from the immutable initial
   // state + the actual uploaded inputs.
@@ -356,6 +478,7 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
   RunResult r{};
   r.total = (uint32_t)(nOut + nState);
   r.matched = 0; r.nonfinite = 0; r.nonmatch = 0; r.maxErr = 0.0;
+  r.maxOutErr = 0.0; r.maxStateErr = 0.0;
   r.guardCorrupt = guardCorrupt;
 
   // Compare output (4096) + state (524288).
@@ -368,6 +491,7 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
       ++r.nonmatch;
       double diff = std::abs(got - exp);
       if (diff > r.maxErr) r.maxErr = diff;
+      if (diff > r.maxOutErr) r.maxOutErr = diff;
     } else {
       ++r.matched;
     }
@@ -381,6 +505,7 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
       ++r.nonmatch;
       double diff = std::abs(got - exp);
       if (diff > r.maxErr) r.maxErr = diff;
+      if (diff > r.maxStateErr) r.maxStateErr = diff;
     } else {
       ++r.matched;
     }
@@ -401,6 +526,57 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
     std::fprintf(stderr, "ornith_gdn_recurrence: FAIL guard corruption (%u)\n", guardCorrupt);
   }
   return r;
+}
+
+// ---------------------------------------------------------------------------
+// M5 negative controls (CPU-only). One shared allocation with the deterministic
+// Fixture C inputs; each error mode injects exactly one deviation so the *correct*
+// GPU output is observed to fall outside tolerance. Negative controls do not
+// modify the correct reference or the uploaded GPU inputs.
+// ---------------------------------------------------------------------------
+struct ControlResult {
+  uint32_t outNonmatch, stateNonmatch;
+  bool allDetected;
+};
+
+static ControlResult negative_controls(vk::Gpu &g, const std::vector<float> &gpuOut,
+                                       const std::vector<float> &gpuState,
+                                       const std::vector<float> &initState) {
+  const uint64_t nOut = (uint64_t)gpuOut.size();
+  const uint64_t nState = (uint64_t)gpuState.size();
+  Layout l = allocate(g, 4u);
+  std::vector<float> zeroInit(nState);
+  fill_fixture_c(l, 4u, zeroInit);  // deterministic; identical to uploaded GPU inputs
+
+  ErrMode modes[] = {ErrMode::Map, ErrMode::SwapAB, ErrMode::SwapQK, ErrMode::ZeroState};
+  const char *labels[] = {"grouped head=h%qkHeads", "alpha<->beta swap",
+                          "Q<->K swap", "initial state zeroed"};
+  ControlResult ctl{};
+  ctl.allDetected = true;
+  ctl.outNonmatch = 0; ctl.stateNonmatch = 0;
+  for (int m = 0; m < 4; ++m) {
+    RecRef ref;
+    ref.final_out.assign(nOut, 0.0f);
+    ref.final_state.assign(nState, 0.0f);
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t j = 0; j < VALUE; ++j)
+        reference(l, h, j, 4u, initState, ref, modes[m]);
+    uint32_t oN = 0, sN = 0;
+    for (uint64_t e = 0; e < nOut; ++e)
+      if (!within_tol(double(gpuOut[e]), ref.final_out[e])) ++oN;
+    for (uint64_t e = 0; e < nState; ++e)
+      if (!within_tol(double(gpuState[e]), ref.final_state[e])) ++sN;
+    ctl.outNonmatch += oN;
+    ctl.stateNonmatch += sN;
+    bool detected = (oN + sN) > 0;
+    ctl.allDetected &= detected;
+    std::printf("  [%s]: out_nonmatch=%llu state_nonmatch=%llu  detected=%s\n",
+        labels[m], (unsigned long long)oN, (unsigned long long)sN,
+        detected ? "YES" : "NO");
+  }
+  g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
+  g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
+  return ctl;
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +656,37 @@ int main(int argc, char **argv) {
     all_ok &= pass(r1, "Fixture B seq step 1");
     RunResult r2 = run_once(g, recPipe, 1u, r1.state);
     all_ok &= pass(r2, "Fixture B seq step 2");
+  }
+
+  // Fixture C: deterministic nonuniform (T=4, grouped head mapping, nonzero
+  // initial state). Single T=4 dispatch on the physical AMD Radeon 780M.
+  {
+    std::vector<float> initStateC((uint64_t)nState);
+    {
+      Layout tmp = allocate(g, 4u);
+      fill_fixture_c(tmp, 4u, initStateC);
+      g.free(tmp.qkv); g.free(tmp.ab); g.free(tmp.alog); g.free(tmp.dtb);
+      g.free(tmp.stateIn); g.free(tmp.stateOut); g.free(tmp.out);
+      g.free(tmp.normW); g.free(tmp.gate);
+    }
+    RunResult rC = run_once(g, recPipe, 4u, initStateC, fill_fixture_c);
+    bool c_ok = (rC.guardCorrupt == 0) && (rC.nonfinite == 0) && (rC.nonmatch == 0);
+    std::printf("ornith_gdn_recurrence [Fixture C (T=4)]: out=%llu state=%llu "
+      "matched(<=tol)=%u nonfinite=%u nonmatch=%u guardCorrupt=%u "
+      "maxOutErr=%g maxStateErr=%g  %s\n",
+      (unsigned long long)(uint64_t)4 * V_HEADS * 128, (unsigned long long)nState,
+      rC.matched, rC.nonfinite, rC.nonmatch, rC.guardCorrupt,
+      rC.maxOutErr, rC.maxStateErr, c_ok ? "PASS" : "FAIL");
+    all_ok &= c_ok;
+
+    // M5: each injected error must be detected by the CPU-only negative
+    // controls (against the unchanged correct GPU output).
+    std::printf("ornith_gdn_recurrence [Fixture C negative controls]:\n");
+    ControlResult ctl = negative_controls(g, rC.out, rC.state, initStateC);
+    std::printf("  detected: out_nonmatch=%llu state_nonmatch=%llu  %s\n",
+      (unsigned long long)ctl.outNonmatch, (unsigned long long)ctl.stateNonmatch,
+      ctl.allDetected ? "ALL DETECTED" : "MISSING DETECTION");
+    all_ok &= ctl.allDetected;
   }
 
   std::printf("ornith_gdn_recurrence: %s\n", all_ok ? "ALL PASS" : "FAIL");
