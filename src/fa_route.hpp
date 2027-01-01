@@ -1,3 +1,4 @@
+#pragma once
 // Capability-aware FA prefill routing decision (Phase 3B.4D.2A).
 //
 // The production dense FA shaders (attn_fa / attn_fa_rdna2, split-K aware)
@@ -12,6 +13,17 @@
 #include <cstdint>
 
 namespace eng {
+
+// SPIR-V Shared-variable reflection result (M3: distinguish "unknown" from
+// verified "zero"). `reflected` is true iff the module was parsed cleanly and
+// `bytes` is then a verified requirement (possibly 0). `reflected` is false when
+// the module could not be walked: `bytes` is unreliable and must never be
+// treated as a verified zero, so routing prefers the numerically-verified
+// low-memory kernel rather than an unverified incompatible one.
+struct SharedMem {
+  bool reflected = false;
+  uint64_t bytes = 0;
+};
 
 // Outcome of the FA prefill routing decision.
 struct FaRoute {
@@ -30,20 +42,29 @@ struct FaRoute {
 // Returns Production when the production dense shader fits, Lowmem when it does
 // not fit but the low-memory kernel does (and when the device limit is unknown),
 // and Unsupported when neither fits the device limit.
-inline FaRoute fa_route(uint64_t denseShared, uint64_t lowmemShared,
+// Route using the production dense shader's reflection tri-state. If the dense
+// requirement is unverified (reflected == false), prefer Lowmem; never route an
+// unverified incompatible shader to Production.
+inline FaRoute fa_route(const SharedMem &dense, uint64_t lowmemShared,
                         uint64_t deviceSharedLimit) {
   FaRoute r;
-  r.denseSharedBytes = denseShared;
+  r.denseSharedBytes = dense.bytes;
   r.lowmemSharedBytes = lowmemShared;
   r.deviceSharedLimit = deviceSharedLimit;
   r.knownLimit = (deviceSharedLimit > 0u);
-  if (!r.knownLimit) {
-    // Unknown limit: the production dense shader's requirement is unverified, so
-    // prefer the numerically-verified low-memory kernel (fits wherever it runs).
+  if (!dense.reflected) {
+    // Unknown dense requirement: the production dense shader's Shared
+    // requirement is unverified, so prefer the numerically-verified
+    // low-memory kernel (fits wherever it runs).
     r.kind = FaRoute::Lowmem;
     return r;
   }
-  if (denseShared <= deviceSharedLimit) {
+  if (!r.knownLimit) {
+    // Unknown device limit: prefer the numerically-verified low-memory kernel.
+    r.kind = FaRoute::Lowmem;
+    return r;
+  }
+  if (dense.bytes <= deviceSharedLimit) {
     r.kind = FaRoute::Production;  // production dense shader fits -> keep it
   } else if (lowmemShared <= deviceSharedLimit) {
     r.kind = FaRoute::Lowmem;      // dense too big; low-memory kernel fits
@@ -51,6 +72,12 @@ inline FaRoute fa_route(uint64_t denseShared, uint64_t lowmemShared,
     r.kind = FaRoute::Unsupported; // neither fits the device limit
   }
   return r;
+}
+
+// Convenience overload for verified dense byte counts (routing test).
+inline FaRoute fa_route(uint64_t denseShared, uint64_t lowmemShared,
+                        uint64_t deviceSharedLimit) {
+  return fa_route(SharedMem{true, denseShared}, lowmemShared, deviceSharedLimit);
 }
 
 // The low-memory dense kernel requires a clean GQA split: nh must be divisible

@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "fa_route.hpp"
 
 namespace vk {
 
@@ -207,7 +208,9 @@ public:
   // Reflect the Shared-variable requirement (bytes) of a compiled SPIR-V file
   // without creating a pipeline. Used by the capability-aware FA routing to
   // compare the production attn_fa shader against maxComputeSharedMemorySize.
-  uint64_t shaderSharedMemory(const std::filesystem::path &spv) const;
+  // Returns an eng::SharedMem tri-state so an unverified reflection (reflected
+  // == false) is distinguishable from a verified zero-byte requirement.
+  eng::SharedMem shaderSharedMemory(const std::filesystem::path &spv) const;
 
   // Command recording into the single command buffer.
   void begin();

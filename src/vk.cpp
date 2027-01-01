@@ -40,49 +40,15 @@ bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
 } // namespace
 
 namespace {
-// Reflect the workgroup shared-memory requirement (bytes) of a SPIR-V module.
-// Sums the size of every top-level Variable declared in the Shared storage
-// class (storage class 226); the element size of an array is resolved against
-// its TypeArray declaration so float/int element sizes are exact. Used by the
-// capability-aware FA routing to compare the production attn_fa shader against
-// the device's maxComputeSharedMemorySize; 0 means the module declared no
-// Shared-variable shared memory.
-uint32_t shaderElementTypeSize(const uint32_t *w, size_t words, uint32_t type) {
-  for (size_t i = 0; i < words;) {
-    const uint32_t word = w[i];
-    const uint32_t op = word >> 2;
-    uint32_t cnt = word & 0xF;
-    if (op == 286u) {  // OpTypeArray
-      if (w[i + 1] == type)
-        return (uint32_t)(w[i + 3]) * shaderElementTypeSize(w, words, w[i + 2]);
-    } else if (op == 287u) {  // OpTypeFloat
-      if (w[i + 1] == type) return 4u;
-    } else if (op == 304u) {  // OpTypeInt
-      if (w[i + 1] == type) return 4u;
-    }
-    if (cnt == 0) cnt = 1u;
-    i += cnt;
-  }
-  return 0u;
-}
-
-uint64_t shaderSharedMemorySize(const uint32_t *w, size_t words) {
-  uint64_t total = 0;
-  for (size_t i = 0; i < words;) {
-    const uint32_t word = w[i];
-    const uint32_t op = word >> 2;
-    uint32_t cnt = word & 0xF;
-    if (op == 278u) {  // OpVariable
-      const uint32_t resultType = w[i + 1];
-      const uint32_t storage = w[i + 3];  // Shared == 226
-      if (storage == 226u)
-        total += shaderElementTypeSize(w, words, resultType);
-    }
-    if (cnt == 0) cnt = 1u;
-    i += cnt;
-  }
-  return total;
-}
+// Runtime SPIR-V reflection is NOT the mechanism here (Phase 3B.4D.2A).
+// The production dense FA shaders are delivered as custom .spv containers
+// (embedded GLSL, not raw SPIR-V), and the architect selected the explicit,
+// verified resource-contract approach instead of a general-purpose binary
+// reflection parser. The verified byte requirements (55296 / 50176 / 512) are
+// associated with shader identity and checked by the build-time regression
+// oracle (tests/glsl_isol); fa_route prefers the numerically-verified
+// low-memory kernel when the dense requirement is unverified. The pipeline
+// function below never reflects the module; p.sharedMemory stays 0.
 } // namespace
 
 void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
@@ -1181,8 +1147,7 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
         spv.string().c_str());
   pipelines_.push_back(p.pipeline);
   p.push = pushBytes;
-  p.sharedMemory = shaderSharedMemorySize(reinterpret_cast<const uint32_t *>(code.data()),
-                                          code.size() / sizeof(uint32_t));
+  p.sharedMemory = 0;  // Never reflect (Phase 3B.4D.2A).
   p.name = spv.filename().string();
   p.layout = layouts_[bucket];
   if (hasExecProps_ && (dumpStats_ || wantIsa))
@@ -1190,13 +1155,20 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
   return p;
 }
 
-uint64_t Gpu::shaderSharedMemory(const std::filesystem::path &spv) const {
+eng::SharedMem Gpu::shaderSharedMemory(const std::filesystem::path &spv) const {
+  // Explicit-contract approach (Phase 3B.4D.2A): the production dense FA shaders
+  // are delivered as custom .spv containers (embedded GLSL, not raw SPIR-V), so
+  // runtime SPIR-V reflection is NOT the mechanism here. We therefore never parse
+  // the module and return reflected == false: the dense Shared requirement is
+  // unverified, and fa_route prefers the numerically-verified low-memory kernel
+  // rather than an unverified incompatible production shader. The verified
+  // byte requirements (55296 / 50176 / 512) are the explicit resource contract,
+  // associated with shader identity and checked by the build-time regression
+  // oracle (tests/glsl_isol), not by runtime reflection.
   std::ifstream in(spv, std::ios::binary);
   if (!in)
     throw Error("cannot open shader " + spv.string());
-  std::vector<char> code((std::istreambuf_iterator<char>(in)), {});
-  return shaderSharedMemorySize(reinterpret_cast<const uint32_t *>(code.data()),
-                                code.size() / sizeof(uint32_t));
+  return eng::SharedMem{false, 0};
 }
 
 void Gpu::dump_pipeline_info(VkPipeline pipe, const std::string &name,

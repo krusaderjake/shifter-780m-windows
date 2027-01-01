@@ -47,6 +47,32 @@ int main() {
   expect(FaRoute::Production, 32768, 512, 32768, "dense == limit");
   expect(FaRoute::Lowmem, 32769, 512, 32768, "dense == limit+1");
 
+  // Tri-state: distinguish "unknown" (reflected == false) from verified "zero".
+  // An unverified dense requirement must never route to Production; a verified
+  // zero-byte requirement fits and routes to Production.
+  {
+    const auto rUnknown = fa_route(eng::SharedMem{false, 0}, 512, 32768u);
+    checks++;
+    std::fprintf(stderr,
+        "[%s] unknown dense (reflected=false, 0 B) -> %s\n",
+        (rUnknown.kind == FaRoute::Lowmem ? "ok  " : "FAIL"),
+        (rUnknown.kind == FaRoute::Production ? "Production" :
+         rUnknown.kind == FaRoute::Lowmem ? "Lowmem" : "Unsupported"));
+    if (rUnknown.kind != FaRoute::Lowmem)
+      throw std::runtime_error("fa_route: wrong decision for unknown dense");
+  }
+  {
+    const auto rZero = fa_route(eng::SharedMem{true, 0}, 512, 32768u);
+    checks++;
+    std::fprintf(stderr,
+        "[%s] verified zero dense (reflected=true, 0 B) -> %s\n",
+        (rZero.kind == FaRoute::Production ? "ok  " : "FAIL"),
+        (rZero.kind == FaRoute::Production ? "Production" :
+         rZero.kind == FaRoute::Lowmem ? "Lowmem" : "Unsupported"));
+    if (rZero.kind != FaRoute::Production)
+      throw std::runtime_error("fa_route: wrong decision for verified zero");
+  }
+
   // Geometry: clean GQA splits acceptable; non-divisible / zero rejected.
   expectGeom(true, 16, 2, "GQA 16/2");
   expectGeom(true, 24, 8, "GQA 24/8");

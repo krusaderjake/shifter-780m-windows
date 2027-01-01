@@ -421,19 +421,19 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   // low-memory dense kernel (attn_fa_lowmem) instead of the split-K path.
   {
     const char *denseName = hasCoop ? "attn_fa.spv" : "attn_fa_rdna2.spv";
-    const uint64_t denseShared = (std::filesystem::exists(spv / denseName))
-      ? gpu_.shaderSharedMemory(spv / denseName) : 0u;
-    const uint64_t lowmemShared = (std::filesystem::exists(spv / "attn_fa_lowmem.spv"))
-      ? gpu_.shaderSharedMemory(spv / "attn_fa_lowmem.spv") : 0u;
+    const eng::SharedMem denseShared = (std::filesystem::exists(spv / denseName))
+      ? gpu_.shaderSharedMemory(spv / denseName) : eng::SharedMem{};
+    const eng::SharedMem lowmemShared = (std::filesystem::exists(spv / "attn_fa_lowmem.spv"))
+      ? gpu_.shaderSharedMemory(spv / "attn_fa_lowmem.spv") : eng::SharedMem{};
     const uint64_t limit = gpu_.info().maxComputeSharedMemorySize;
-    const auto route = eng::fa_route(denseShared, lowmemShared, limit);
+    const auto route = eng::fa_route(denseShared, lowmemShared.bytes, limit);
     if (route.kind == eng::FaRoute::Lowmem &&
         eng::fa_lowmem_geometry_ok(c.heads, c.kvHeads)) {
       faLowmemRoute_ = true;
       std::fprintf(stderr,
         "fa_route: production dense '%s' shared %llu B > %llu B device limit; "
         "prefill routes to low-memory dense attn_fa_lowmem\n",
-        denseName, (unsigned long long)denseShared, (unsigned long long)limit);
+        denseName, (unsigned long long)denseShared.bytes, (unsigned long long)limit);
     }
   }
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
