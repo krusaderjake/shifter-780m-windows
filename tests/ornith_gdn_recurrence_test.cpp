@@ -980,16 +980,20 @@ int main(int argc, char **argv) {
   all_ok &= d1detected;
 
   // D2 (integrated): reuse Fixture C inputs; run rec_s4 to obtain the GPU raw
-  // outputs, then run norm_gate on that same raw; the combined output must equal
-  // norm(raw). Reuses the verified rec pipeline + norm pipeline.
+  // outputs and recurrent state, then run norm_gate on that same raw; the
+  // combined pipeline (rec_s4 + norm_gate) must equal norm(raw). Independently
+  // verifies raw recurrence + recurrent state against the CPU reference, plus
+  // the integrated normalized output. Uses BF16 identity normW (0x3F80) and the
+  // spec grid (vHeads, T, 1u).
   {
     Layout l = allocate(g, 4u);
     std::vector<float> initStateC((uint64_t)nState);
     fill_fixture_c(l, 4u, initStateC);  // fills qkv/ab/alog/dtb/stateIn
-    // normW identity (1.0) + deterministic gate for the integrated run.
+
+    // BF16 identity normW (1.0 = 0x3F80) for the integrated norm run.
     std::memset(reinterpret_cast<char *>(l.normW.payload), 0, (std::size_t)l.normW.payloadBytes);
     for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i)
-      reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload))[i] = (uint16_t)0x3C00;
+      reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload))[i] = (uint16_t)0x3F80;
     // Deterministic gate laid out like out_: gate[(t*vHeads+h)*128+j).
     std::vector<float> gateD2((uint64_t)4u * V_HEADS * 128u);
     for (uint32_t t = 0; t < 4u; ++t)
@@ -998,7 +1002,21 @@ int main(int argc, char **argv) {
           gateD2[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
     std::memcpy(reinterpret_cast<char *>(l.gate.payload), gateD2.data(), sizeof(float) * gateD2.size());
 
-    // rec_s4 dispatch -> raw into l.out.
+    // Independent CPU recurrence reference (computed BEFORE the GPU dispatch,
+    // from the immutable initial state + the actual uploaded inputs).
+    RecRef raw;
+    raw.final_out.resize((uint64_t)4u * V_HEADS * 128);
+    raw.final_state.resize((uint64_t)V_HEADS * 128u * 128);
+    std::memset(raw.final_out.data(), 0, sizeof(float) * raw.final_out.size());
+    std::memset(raw.final_state.data(), 0, sizeof(float) * raw.final_state.size());
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t j = 0; j < VALUE; ++j)
+        reference(l, h, j, 4u, initStateC, raw);
+
+    const uint64_t nOut = (uint64_t)4u * V_HEADS * 128;   // 16384
+    const uint64_t nState = (uint64_t)V_HEADS * 128u * 128; // 524288
+
+    // rec_s4 dispatch -> raw into l.out + final state into l.stateOut.
     RecSPush rs{};
     rs.qkv = l.qkv.device; rs.ab = l.ab.device; rs.alog = l.alog.device;
     rs.dtb = l.dtb.device; rs.stateIn = l.stateIn.device; rs.stateOut = l.stateOut.device;
@@ -1009,18 +1027,60 @@ int main(int argc, char **argv) {
     g.dispatch(recPipe, rs, GDN_SPL_DISPATCH, 1u);
     g.submit_wait();
 
-    // Capture the GPU raw outputs (before norm_gate overwrites out_).
-    std::vector<float> rawD2((uint64_t)4 * V_HEADS * 128u);
-    std::memcpy(rawD2.data(), reinterpret_cast<char *>(l.out.payload), sizeof(float) * rawD2.size());
+    // Snapshot GPU raw output + recurrent state for CPU comparison.
+    auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
+    auto *statep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.stateOut.payload));
+
+    // Raw-recurrence + recurrent-state verification against the CPU reference.
+    uint32_t rawNonfinite = 0, rawNonmatch = 0; double maxRawErr = 0.0, maxStateErr = 0.0;
+    for (uint64_t e = 0; e < nOut; ++e) {
+      double got = outp[e];
+      double exp = raw.final_out[e];
+      if (!std::isfinite(got)) { ++rawNonfinite; }
+      else {
+        double diff = std::abs(got - exp);
+        if (diff > maxRawErr) maxRawErr = diff;
+        if (!within_tol(got, exp)) ++rawNonmatch;
+      }
+    }
+    for (uint64_t e = 0; e < nState; ++e) {
+      double got = statep[e];
+      double exp = raw.final_state[e];
+      if (!std::isfinite(got)) { ++rawNonfinite; }
+      else {
+        double diff = std::abs(got - exp);
+        if (diff > maxStateErr) maxStateErr = diff;
+        if (!within_tol(got, exp)) ++rawNonmatch;
+      }
+    }
+
+    // Real memory-guard check (M3): verify the 256-byte sentinel guards on the
+    // dispatched state buffers survived the GPU writes. Out-of-range writes must
+    // land in the guards without corrupting the payload; corruption of either the
+    // prefix or suffix sentinel pattern indicates the guard was violated. The
+    // `gChecked` accumulator tracks the guard bytes checked; only true sentinel
+    // corruption is summed into `guardCorrupt` (the verify_guards return value is
+    // never added to the corruption counter).
+    uint32_t guardCorrupt = 0;
+    uint64_t gChecked = 0;
+    {
+      uint32_t pCorrupt = 0, sCorrupt = 0;
+      gChecked += verify_guards(l.stateOut, pCorrupt, sCorrupt);
+      guardCorrupt += pCorrupt + sCorrupt;
+      gChecked += verify_guards(l.stateIn, pCorrupt, sCorrupt);
+      guardCorrupt += pCorrupt + sCorrupt;
+      gChecked += verify_guards(l.out, pCorrupt, sCorrupt);
+      guardCorrupt += pCorrupt + sCorrupt;
+    }
 
     // norm_reference (None, eps=1e-5) against the captured raw.
-    std::vector<uint16_t> normWv2((uint64_t)V_HEADS * 128u, (uint16_t)0x3C00);
-    std::vector<float> expD2((uint64_t)4 * V_HEADS * 128u, 0.0f);
+    std::vector<uint16_t> normWv2((uint64_t)V_HEADS * 128u, (uint16_t)0x3F80);
+    std::vector<float> expD2((uint64_t)4u * V_HEADS * 128u, 0.0f);
     for (uint32_t h = 0; h < V_HEADS; ++h)
       for (uint32_t t = 0; t < 4u; ++t)
-        norm_reference(rawD2, h, t, 4u, normWv2, gateD2, expD2, NormErrMode::None, 1e-5f);
+        norm_reference(raw.final_out, h, t, 4u, normWv2, gateD2, expD2, NormErrMode::None, 1e-5f);
 
-    // norm_gate dispatch on l.out (in-place) -> normalized output.
+    // norm_gate dispatch on l.out (in-place), spec grid (vHeads, T, 1u).
     NormPush np{};
     np.qkv = l.qkv.device; np.ab = l.ab.device; np.alog = l.alog.device;
     np.dtb = l.dtb.device; np.stateIn = l.stateIn.device; np.stateOut = l.stateOut.device;
@@ -1028,27 +1088,33 @@ int main(int argc, char **argv) {
     np.qkHeads = QK_HEADS; np.vHeads = V_HEADS; np.T = 4u; np.C = C;
     np.gateStride = GATE_STRIDE; np.eps = 1e-5f;
     g.begin();
-    g.dispatch(normPipe, np, V_HEADS * 4u, 1u);
+    g.dispatch(normPipe, np, V_HEADS, 4u, 1u);
     g.submit_wait();
 
-    std::vector<float> normOut2((uint64_t)4 * V_HEADS * 128u);
+    std::vector<float> normOut2((uint64_t)4u * V_HEADS * 128u);
     std::memcpy(normOut2.data(), reinterpret_cast<char *>(l.out.payload), sizeof(float) * normOut2.size());
-
-    uint32_t nm2 = 0, nf2 = 0; double max2 = 0.0;
-    for (uint64_t e = 0; e < (uint64_t)4 * V_HEADS * 128u; ++e) {
+    uint32_t normNonfinite = 0, normNonmatch = 0; double maxNormErr = 0.0;
+    for (uint64_t e = 0; e < (uint64_t)4u * V_HEADS * 128u; ++e) {
       double got = normOut2[e], expv = expD2[e];
-      if (!std::isfinite(got)) { ++nf2; }
+      if (!std::isfinite(got)) { ++normNonfinite; }
       else {
         double d = std::abs(got - expv);
-        if (d > max2) max2 = d;
-        if (!within_tol(got, expv)) { ++nm2; }
+        if (d > maxNormErr) maxNormErr = d;
+        if (!within_tol(got, expv)) ++normNonmatch;
       }
     }
-    bool d2_ok = (nf2 == 0) && (nm2 == 0);
-    std::printf("ornith_gdn_norm [D2 integrated (T=4)]: out=%llu matched(<=tol)=%llu "
-                "nonfinite=%u nonmatch=%u maxErr=%g  %s\n",
-                (unsigned long long)(uint64_t)4 * V_HEADS * 128,
-                (unsigned long long)((uint64_t)4 * V_HEADS * 128 - nm2 - nf2), nf2, nm2, max2,
+
+    bool d2_raw_ok = (rawNonfinite == 0) && (rawNonmatch == 0);
+    bool d2_norm_ok = (normNonfinite == 0) && (normNonmatch == 0);
+    bool d2_ok = d2_raw_ok && d2_norm_ok && (guardCorrupt == 0);
+    std::printf("ornith_gdn_norm [D2 integrated (T=4)]: "
+                "raw: matched<=tol=%llu nonfinite=%u nonmatch=%u maxErr=%g  "
+                "norm: matched<=tol=%llu nonfinite=%u nonmatch=%u maxErr=%g  "
+                "guardCorrupt=%u  %s\n",
+                (unsigned long long)(nOut + nState - rawNonmatch - rawNonfinite),
+                rawNonfinite, rawNonmatch, maxRawErr,
+                (unsigned long long)((uint64_t)4u * V_HEADS * 128 - normNonmatch - normNonfinite),
+                normNonfinite, normNonmatch, maxNormErr, guardCorrupt,
                 d2_ok ? "PASS" : "FAIL");
     all_ok &= d2_ok;
 
