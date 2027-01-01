@@ -176,6 +176,9 @@ target_link_libraries(vk_device_test PRIVATE Vulkan::Vulkan)
 # gdn_split_test / kv_layout_test / fa_slice_test: self-contained
 add_executable(gdn_split_test tests/gdn_split_test.cpp)
 add_executable(kv_layout_test tests/kv_layout_test.cpp)
+# fa_route_test: self-contained deterministic FA prefill routing decision test.
+add_executable(fa_route_test tests/fa_route_test.cpp)
+target_include_directories(fa_route_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(fa_slice_test tests/qwen36_fa_slice.cpp)
 target_include_directories(fa_slice_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # fa_slice_gpu: test + vk.cpp, -DTEST_FA_GPU, -lvulkan

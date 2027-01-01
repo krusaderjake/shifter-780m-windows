@@ -309,6 +309,11 @@ private:
   std::unique_ptr<VisionModel> vision_;
   bool isInkling_ = false;
   bool isQwen4_ = false;
+  // Capability-aware FA prefill routing (Phase 3B.4D.2A): true when the
+  // production dense FA shader's shared-memory requirement exceeds the device
+  // maxComputeSharedMemorySize, so the numerically-verified low-memory dense
+  // kernel (attn_fa_lowmem) must be used for prefill. Computed in qwen4_init.
+  bool faLowmemRoute_ = false;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;

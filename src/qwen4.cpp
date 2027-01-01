@@ -1,6 +1,7 @@
 // Qwen4-35B-A3B (Hyper-Connections + GDN sigmoid + QSA Lightning Indexer +
 // SSD-backed PLE n-gram embeddings + built-in QSA/HC MTP) on Vulkan.
 #include "model.hpp"
+#include "fa_route.hpp"
 #include "gdn_split.hpp"
 #include "ggml_ref.hpp"
 
@@ -408,6 +409,33 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
     pipe_["attn_fa_s"] = mk("attn_fa_rdna2", 80, {1u, 1u});
   }
   pipe_["attn_fa_merge_h"] = mk("attn_fa_merge", 40, {1u});
+  // Low-memory dense FA (Phase 3B.4D.2A): numerically-verified single-pass
+  // dense kernel (~512 B shared) that fits under the AMD Radeon 780M compute
+  // shared-memory limit where the production dense attn_fa shader cannot.
+  // Registered for the production output contract: OUT_FP16=1, KVFMT=0 (FP16 KV).
+  pipe_["attn_fa_lowmem"] = mk("attn_fa_lowmem", 80, {1u, 0u});
+
+  // Capability-aware FA prefill routing: reflect the production dense FA
+  // shader's Shared-variable requirement and compare against the device
+  // maxComputeSharedMemorySize. When it does not fit, route prefill to the
+  // low-memory dense kernel (attn_fa_lowmem) instead of the split-K path.
+  {
+    const char *denseName = hasCoop ? "attn_fa.spv" : "attn_fa_rdna2.spv";
+    const uint64_t denseShared = (std::filesystem::exists(spv / denseName))
+      ? gpu_.shaderSharedMemory(spv / denseName) : 0u;
+    const uint64_t lowmemShared = (std::filesystem::exists(spv / "attn_fa_lowmem.spv"))
+      ? gpu_.shaderSharedMemory(spv / "attn_fa_lowmem.spv") : 0u;
+    const uint64_t limit = gpu_.info().maxComputeSharedMemorySize;
+    const auto route = eng::fa_route(denseShared, lowmemShared, limit);
+    if (route.kind == eng::FaRoute::Lowmem &&
+        eng::fa_lowmem_geometry_ok(c.heads, c.kvHeads)) {
+      faLowmemRoute_ = true;
+      std::fprintf(stderr,
+        "fa_route: production dense '%s' shared %llu B > %llu B device limit; "
+        "prefill routes to low-memory dense attn_fa_lowmem\n",
+        denseName, (unsigned long long)denseShared, (unsigned long long)limit);
+    }
+  }
   pipe_["q4_qsa_prep"] = mk("qwen4_qsa_prep", sizeof(QsaPrepPush));
   pipe_["q4_qsa_pool"] = mk("qwen4_qsa_pool", sizeof(QsaPoolPush));
   pipe_["q4_qsa_score"] = mk("qwen4_qsa_score", sizeof(QsaScorePush));
@@ -1371,7 +1399,16 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   // - QSA block-sparse attention in sub-batches of QsaBatch for tokens with pos >= 2051
   const uint32_t denseT = (pos0 < QsaDenseLimit) ? std::min(T, QsaDenseLimit - pos0) : 0u;
   if (denseT > 0) {
-    if (!gpu_.info().cooperativeMatrix) {
+    if (faLowmemRoute_) {
+      // Low-memory dense single-pass dense (T, NH, 1) dispatch: one workgroup
+      // per query token (x) and query head (y), 128 threads per workgroup.
+      // Uses the same 80-byte FaPush ABI as the split-K path; part defaults to
+      // 0 (single-pass, no partial accumulation).
+      FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
+                c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
+      gpu_.dispatch(pipe_["attn_fa_lowmem"], fa, denseT, c.heads);
+      gpu_.barrier();
+    } else if (!gpu_.info().cooperativeMatrix) {
       // RDNA2: Wave32 FP32-FMA FlashAttention (attn_fa_rdna2, BM=16, BN=64).
       // fa_splits splits short chunks over 64-key blocks; full denseT=2051 runs
       // in ~30-40 ms/layer (well below amdgpu's 2,000 ms compute ring timeout).

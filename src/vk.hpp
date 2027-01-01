@@ -53,6 +53,7 @@ struct Pipeline {
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   uint32_t push = 0;
+  uint64_t sharedMemory = 0;  // Reflected Shared-variable requirement (bytes).
   std::string name;
 };
 
@@ -65,6 +66,10 @@ struct Info {
   bool sparseBuffer = false;
   uint32_t maxPush = 0;
   uint64_t maxBufferSize = 0, maxMemoryAllocationSize = 0;
+  // Max compute workgroup shared memory (VK limit). The dense production
+  // attn_fa shaders exceed this on the 780M (32768 B), so the capability-aware
+  // FA routing needs it; a zero value means the limit was not reported.
+  uint32_t maxComputeSharedMemorySize = 0;
 };
 
 // Comprehensive Vulkan device capability inventory. One struct per physical
@@ -129,6 +134,7 @@ struct DeviceCaps {
   // Engine-relevant limits (subset of Gpu::info_).
   uint32_t maxPush = 0;
   uint64_t maxBufferSize = 0, maxMemoryAllocationSize = 0;
+  uint32_t maxComputeSharedMemorySize = 0;
 
   // Discovered, fully-enumerable sets.
   std::vector<std::string> extensions;
@@ -197,6 +203,11 @@ public:
 
   Pipeline pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
                     std::vector<uint32_t> specialization = {});
+
+  // Reflect the Shared-variable requirement (bytes) of a compiled SPIR-V file
+  // without creating a pipeline. Used by the capability-aware FA routing to
+  // compare the production attn_fa shader against maxComputeSharedMemorySize.
+  uint64_t shaderSharedMemory(const std::filesystem::path &spv) const;
 
   // Command recording into the single command buffer.
   void begin();

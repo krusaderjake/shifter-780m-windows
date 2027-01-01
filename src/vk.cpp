@@ -39,6 +39,52 @@ bool has_ext(const std::vector<VkExtensionProperties> &all, const char *name) {
 }
 } // namespace
 
+namespace {
+// Reflect the workgroup shared-memory requirement (bytes) of a SPIR-V module.
+// Sums the size of every top-level Variable declared in the Shared storage
+// class (storage class 226); the element size of an array is resolved against
+// its TypeArray declaration so float/int element sizes are exact. Used by the
+// capability-aware FA routing to compare the production attn_fa shader against
+// the device's maxComputeSharedMemorySize; 0 means the module declared no
+// Shared-variable shared memory.
+uint32_t shaderElementTypeSize(const uint32_t *w, size_t words, uint32_t type) {
+  for (size_t i = 0; i < words;) {
+    const uint32_t word = w[i];
+    const uint32_t op = word >> 2;
+    uint32_t cnt = word & 0xF;
+    if (op == 286u) {  // OpTypeArray
+      if (w[i + 1] == type)
+        return (uint32_t)(w[i + 3]) * shaderElementTypeSize(w, words, w[i + 2]);
+    } else if (op == 287u) {  // OpTypeFloat
+      if (w[i + 1] == type) return 4u;
+    } else if (op == 304u) {  // OpTypeInt
+      if (w[i + 1] == type) return 4u;
+    }
+    if (cnt == 0) cnt = 1u;
+    i += cnt;
+  }
+  return 0u;
+}
+
+uint64_t shaderSharedMemorySize(const uint32_t *w, size_t words) {
+  uint64_t total = 0;
+  for (size_t i = 0; i < words;) {
+    const uint32_t word = w[i];
+    const uint32_t op = word >> 2;
+    uint32_t cnt = word & 0xF;
+    if (op == 278u) {  // OpVariable
+      const uint32_t resultType = w[i + 1];
+      const uint32_t storage = w[i + 3];  // Shared == 226
+      if (storage == 226u)
+        total += shaderElementTypeSize(w, words, resultType);
+    }
+    if (cnt == 0) cnt = 1u;
+    i += cnt;
+  }
+  return total;
+}
+} // namespace
+
 void gather_device_caps(VkPhysicalDevice phys, DeviceCaps &out) {
   VkPhysicalDeviceProperties prop{};
   vkGetPhysicalDeviceProperties(phys, &prop);
@@ -338,6 +384,7 @@ Gpu::Gpu(bool verbose, const std::string &device) {
   info_.maxBufferSize = m4.maxBufferSize;
   info_.maxMemoryAllocationSize = m3.maxMemoryAllocationSize;
   info_.maxPush = props.properties.limits.maxPushConstantsSize;
+  info_.maxComputeSharedMemorySize = props.properties.limits.maxComputeSharedMemorySize;
   info_.integerDot4x8Accelerated = dotp.integerDotProduct4x8BitPackedSignedAccelerated;
   tsPeriod_ = props.properties.limits.timestampPeriod;
 
@@ -1134,11 +1181,22 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
         spv.string().c_str());
   pipelines_.push_back(p.pipeline);
   p.push = pushBytes;
+  p.sharedMemory = shaderSharedMemorySize(reinterpret_cast<const uint32_t *>(code.data()),
+                                          code.size() / sizeof(uint32_t));
   p.name = spv.filename().string();
   p.layout = layouts_[bucket];
   if (hasExecProps_ && (dumpStats_ || wantIsa))
     dump_pipeline_info(p.pipeline, p.name, specialization);
   return p;
+}
+
+uint64_t Gpu::shaderSharedMemory(const std::filesystem::path &spv) const {
+  std::ifstream in(spv, std::ios::binary);
+  if (!in)
+    throw Error("cannot open shader " + spv.string());
+  std::vector<char> code((std::istreambuf_iterator<char>(in)), {});
+  return shaderSharedMemorySize(reinterpret_cast<const uint32_t *>(code.data()),
+                                code.size() / sizeof(uint32_t));
 }
 
 void Gpu::dump_pipeline_info(VkPipeline pipe, const std::string &name,
