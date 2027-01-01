@@ -122,7 +122,7 @@ static void reference(const float* qf, const float* kf, const float* vf,
   double acc[HDIM];
   for (uint32_t d = 0; d < HDIM; ++d) { acc[d] = 0.0; }
 
-  for (uint32_t k = 0; k <= t; ++k) {
+  for (uint32_t k = 0; k <= POS0 + t; ++k) {
     const float* kk = kf + (uint64_t(kvh) * CAP + k) * HDIM;
     const float* vv = vf + (uint64_t(kvh) * CAP + k) * HDIM;
     double s = 0.0;
@@ -345,13 +345,13 @@ int main(int argc, char** argv) {
       fprintf(f, "qh_enc:");
       for (uint32_t d = 0; d < HDIM; ++d) fprintf(f, " %04x", qh_u[(uint64_t(firstT)*NH + firstH)*HDIM + d]);
       fprintf(f, "\nk_enc:");
-      for (uint32_t k = 0; k <= firstT; ++k) {
+      for (uint32_t k = 0; k <= POS0 + firstT; ++k) {
         fprintf(f, " [k%u]=", k);
         for (uint32_t d = 0; d < HDIM; ++d)
           fprintf(f, " %04x", kc_u[(uint64_t(kvh)*CAP + k)*HDIM + d]);
       }
       fprintf(f, "\nvc_enc:");
-      for (uint32_t k = 0; k <= firstT; ++k) {
+      for (uint32_t k = 0; k <= POS0 + firstT; ++k) {
         fprintf(f, " [k%u]=", k);
         for (uint32_t d = 0; d < HDIM; ++d)
           fprintf(f, " %04x", vc_u[(uint64_t(kvh)*CAP + k)*HDIM + d]);

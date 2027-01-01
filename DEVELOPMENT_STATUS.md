@@ -745,6 +745,18 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Pre-existing, out-of-scope failure.** `tests/ornith_fa_lowmem_audit.exe` FAILs (EXIT=1): total=32768 matched(<=1ULP)=17 nonmatch=32751. **Pre-existing at HEAD `3b13d3d`** (verified via `git stash` revert + rebuild: identical FAIL). It does **not** compile `src/qwen4.cpp` (CMake target `tests/ornith_fa_lowmem_audit.cpp src/vk.cpp`) — so this wiring change cannot cause it. Root cause: the audit test exercises the *raw-shader* gate contract `gateStride=NH*HDIM=4096`, structurally distinct from the production `gateStride=QW=9216` contract that `ornith_fa_production_test` uses; the kernel shader is the verified contract and is not to be modified. Documented here as a known limitation for follow-up; outside the 2B.1 wiring scope.
 - **Git:** HEAD `3b13d3d`, in sync with `origin/windows-port`; to be committed only `src/qwen4.cpp` (wiring) and `DEVELOPMENT_STATUS.md`; `build/`/`spv/` gitignored. No force/amend.
 
+## Phase 3B.4D.2B.2 — Recover the standalone attention audit: correct the *CPU reference* causal boundary **COMPLETE — ROOT CAUSE CONFIRMED, AUDIT RECOVERED**
+
+- **Scope.** Resolve the `tests/ornith_fa_lowmem_audit` FAIL without modifying the verified production shader or dispatch. Inspect the audit's CPU reference causal boundary and the fixture `pos0`; correct the reference to attend through `pos0 + t` inclusive if it still used the local-only boundary; rerun the audit + the two GPU tests; checkpoint + git. **Restrictions:** no shader change, no production-dispatch change, no gate-stride change, no tolerance relaxation, no new deps, no model loading.
+- **Task 1 — Inspect.** Confirmed root cause. The shader uses `uint kMax = p.pos0 + t;`. The audit fixture `POS0 = 4` (test line 93; `pos0=4, capacity=16 > T=8`, nonzero gate). The CPU `reference()` causal loop used the *local-only* boundary `for (uint32_t k = 0; k <= t; ++k)` — it attended only through local token index `t`, never through `pos0 + t`. This is the architect's leading hypothesis, confirmed. The two diagnostic print-out loops (`k <= firstT`) were likewise local-only.
+- **Task 2 — Correct (no shader).** `tests/ornith_fa_lowmem_audit.cpp`: reference loop `k <= t` → `k <= POS0 + t`; diagnostic loops `k <= firstT` → `k <= POS0 + firstT`. Preserved: independent double-precision two-pass softmax, existing FP16 input representation, `gateStride=4096`, nonzero starting position, one-ULP tolerance, distinctive cached/future-key fixtures. **No shader, no gate-stride, no tolerance change.** (The prior "gateStride=4096 vs 9216 is out-of-scope" hypothesis in 3B.4D.2B.1 was a red herring; the true cause was the reference's causal boundary.)
+- **Task 3 — Verify (physical AMD Radeon 780M).** Fresh build EXIT=0 (only pre-existing C4996 `fopen` warning):
+  - `ornith_fa_lowmem_audit`: `total=32768 matched(<=1ULP)=32768 nonfinite=0 nonmatch=0 maxUlp=1` → **PASS, exit 0**.
+  - `ornith_fa_lowmem_test`: `total=32768 matched=32768 nonfinite=0 nonmatch=0` → **PASS, exit 0** (no regression).
+  - `ornith_fa_production_test`: `total=131072 matched=131072 nonfinite=0 nonmatch=0` → **PASS, exit 0** (no regression; all 4 fixtures A–D pass, incl. the pos0=8/gate=1 fixture).
+- **Task 4 — Git.** Commit only `tests/ornith_fa_lowmem_audit.cpp` + `DEVELOPMENT_STATUS.md`; push normally to `origin/windows-port`; verify local HEAD == remote hash.
+- **GPU-execution caveat:** local physical 780M; genuine dispatch + numerical agreement; remote/CI hosts lacking the physical 780M cannot establish it — target verification there stays VERIFICATION_PENDING.
+
 ## Phase 3B.4D.1E — Standalone FA Acceptance Audit (pos0>0, capacity>T, nonzero gate) **COMPLETE**
 
 - **Scope:** bounded numerical audit of `src/shaders/attn_fa_lowmem.comp` covering the two acceptance
@@ -808,3 +820,12 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   test remains a pre-existing out-of-scope failure (raw-shader 4096 stride vs production 9216;
   not compilable from `qwen4.cpp`). Committed `src/qwen4.cpp` + status doc, pushed normally to
   `origin/windows-port`, local HEAD == remote HEAD.
+- **Phase 3B.4D.2B.2 standalone attention audit** is now **COMPLETE** and recovered on the
+  physical AMD Radeon 780M: the failing `ornith_fa_lowmem_audit` was caused by the CPU
+  `reference()` attending only through the *local* boundary `k <= t` instead of the shader's
+  `kMax = p.pos0 + t` with `pos0=4`. Correcting the reference to `k <= POS0 + t` (no shader,
+  no gate-stride, no tolerance change) made the audit PASS (32768/32768, 0 nonfinite, 0
+  nonmatch) with no regression in `ornith_fa_lowmem_test` (32768/32768) or `ornith_fa_production_test`
+  (131072/131072, all 4 fixtures). The prior 4096-vs-9216 "out-of-scope" label was a red herring.
+  Committed `tests/ornith_fa_lowmem_audit.cpp` + status doc, pushed normally to `origin/windows-port`,
+  local HEAD == remote HEAD.
