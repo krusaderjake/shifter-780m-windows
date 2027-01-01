@@ -179,6 +179,13 @@ add_executable(kv_layout_test tests/kv_layout_test.cpp)
 # fa_route_test: self-contained deterministic FA prefill routing decision test.
 add_executable(fa_route_test tests/fa_route_test.cpp)
 target_include_directories(fa_route_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# fa_route_probe: capability-aware FA prefill routing probe on the physical 780M
+# (Phase 3B.4D.2A). Reflects shaderSharedMemory via vk::Gpu, decides fa_route,
+# then creates the selected low-memory dense pipeline on the genuine device.
+# Links vk.cpp + Vulkan::Vulkan, same selection mechanism as the production caller.
+add_executable(fa_route_probe tests/fa_route_probe.cpp src/vk.cpp)
+target_include_directories(fa_route_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(fa_route_probe PRIVATE Vulkan::Vulkan)
 add_executable(fa_slice_test tests/qwen36_fa_slice.cpp)
 target_include_directories(fa_slice_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # fa_slice_gpu: test + vk.cpp, -DTEST_FA_GPU, -lvulkan

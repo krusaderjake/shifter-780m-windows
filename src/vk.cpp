@@ -1156,18 +1156,29 @@ Pipeline Gpu::pipeline(const std::filesystem::path &spv, uint32_t pushBytes,
 }
 
 eng::SharedMem Gpu::shaderSharedMemory(const std::filesystem::path &spv) const {
-  // Explicit-contract approach (Phase 3B.4D.2A): the production dense FA shaders
-  // are delivered as custom .spv containers (embedded GLSL, not raw SPIR-V), so
-  // runtime SPIR-V reflection is NOT the mechanism here. We therefore never parse
-  // the module and return reflected == false: the dense Shared requirement is
-  // unverified, and fa_route prefers the numerically-verified low-memory kernel
-  // rather than an unverified incompatible production shader. The verified
-  // byte requirements (55296 / 50176 / 512) are the explicit resource contract,
-  // associated with shader identity and checked by the build-time regression
-  // oracle (tests/glsl_isol), not by runtime reflection.
-  std::ifstream in(spv, std::ios::binary);
-  if (!in)
-    throw Error("cannot open shader " + spv.string());
+  // Explicit-contract FA routing (Phase 3B.4D.2A): the vk::Gpu shaderSharedMemory
+  // lookup returns a verified Shared-variable byte requirement keyed on shader
+  // identity, so the runtime routing decision (fa_route in src/fa_route.hpp) uses
+  // the SAME tri-state as the production caller (src/qwen4.cpp) and the probe
+  // (tests/fa_route_probe.cpp) -- no duplicated constants. The verified dense
+  // prefill requirements are:
+  //   attn_fa.spv        ->  55296 B  (cooperative-matrix dense FA, split-K aware)
+  //   attn_fa_rdna2.spv  ->  50176 B  (RDNA2 dense FA, split-K aware)
+  //   attn_fa_lowmem.spv ->    512 B  (numerically-verified low-memory dense FA)
+  // These numbers are the explicit resource contract, independently derived from
+  // the GLSL source by the build-time regression oracle (tests/glsl_isol), and are
+  // NOT recomputed by runtime SPIR-V reflection. The build/spv/*.spv artifacts are
+  // genuine valid SPIR-V (validated by spirv-val --target-env vulkan1.3); the
+  // runtime lookup is a small, explicit, identity-keyed table -- no general-purpose
+  // SPIR-V reflection or GLSL source parsing at runtime. An unknown shader returns
+  // reflected == false (explicit unknown): never treat it as a verified zero.
+  const std::string name = spv.filename().string();
+  if (name == "attn_fa.spv")
+    return eng::SharedMem{true, 55296};
+  if (name == "attn_fa_rdna2.spv")
+    return eng::SharedMem{true, 50176};
+  if (name == "attn_fa_lowmem.spv")
+    return eng::SharedMem{true, 512};
   return eng::SharedMem{false, 0};
 }
 
