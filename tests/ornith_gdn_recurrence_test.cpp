@@ -117,7 +117,8 @@ static uint64_t verify_guards(const guard::GuardedBuffer &gb, uint32_t &prefixCo
   for (uint64_t i = 0; i < guard::GUARD_BYTES; ++i) {
     if ((uint8_t)prefix[i] != guard::kPrefixSentinel) ++prefixCorrupt;
     if ((uint8_t)suffix[i] != guard::kSuffixSentinel) ++suffixCorrupt;
-    ++checked;
+    ++checked;  // one prefix byte checked
+    ++checked;  // one suffix byte checked (prefix+suffix = 2*GUARD_BYTES total)
   }
   return checked;
 }
@@ -533,6 +534,8 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
     guardCorrupt += pCorrupt + sCorrupt;
     gChecked += verify_guards(l.stateIn, pCorrupt, sCorrupt);
     guardCorrupt += pCorrupt + sCorrupt;
+    gChecked += verify_guards(l.out, pCorrupt, sCorrupt);
+    guardCorrupt += pCorrupt + sCorrupt;
   }
 
   RunResult r{};
@@ -684,7 +687,7 @@ static const char *normErrLabel[] = {
     "omitted RMS norm", "cross-head rms grouping"};
 
 struct NormResult {
-  uint32_t total, matched, nonfinite, nonmatch;
+  uint32_t total, matched, nonfinite, nonmatch, guardCorrupt;
   double maxErr;
   std::vector<float> out;
 };
@@ -775,7 +778,7 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
   np.eps = eps;
 
   g.begin();
-  g.dispatch(normPipe, np, V_HEADS * T, 1u);  // grid (vHeads, T)
+  g.dispatch(normPipe, np, V_HEADS, T, 1u);  // grid (vHeads, T)
   g.submit_wait();
 
   auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
@@ -783,6 +786,18 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
   NormResult r{};
   r.total = (uint32_t)nOut;
   r.matched = 0; r.nonfinite = 0; r.nonmatch = 0; r.maxErr = 0.0;
+  uint32_t guardCorrupt = 0;
+  uint64_t gChecked = 0;
+  {
+    uint32_t pCorrupt = 0, sCorrupt = 0;
+    gChecked += verify_guards(l.stateOut, pCorrupt, sCorrupt);
+    guardCorrupt += pCorrupt + sCorrupt;
+    gChecked += verify_guards(l.stateIn, pCorrupt, sCorrupt);
+    guardCorrupt += pCorrupt + sCorrupt;
+    gChecked += verify_guards(l.out, pCorrupt, sCorrupt);
+    guardCorrupt += pCorrupt + sCorrupt;
+  }
+  r.guardCorrupt = guardCorrupt;
   for (uint64_t e = 0; e < nOut; ++e) {
     double got = outp[e];
     double expv = exp[e];
@@ -801,10 +816,10 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
   r.out.assign(outp, outp + nOut);
 
   std::printf("ornith_gdn_norm [%s]: out=%llu matched(<=tol)=%u nonfinite=%u "
-              "nonmatch=%u maxErr=%g  %s\n",
+              "nonmatch=%u guardCorrupt=%u maxErr=%g  %s\n",
               normErrLabel[(int)mode], (unsigned long long)nOut, r.matched,
-              r.nonfinite, r.nonmatch, r.maxErr,
-              ((r.nonfinite == 0) && (r.nonmatch == 0)) ? "PASS" : "FAIL");
+              r.nonfinite, r.nonmatch, r.guardCorrupt, r.maxErr,
+              ((r.nonfinite == 0) && (r.nonmatch == 0) && (r.guardCorrupt == 0)) ? "PASS" : "FAIL");
 
   g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
   g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base); g.free(l.normW.base); g.free(l.gate.base);
@@ -1032,7 +1047,10 @@ int main(int argc, char **argv) {
     auto *statep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.stateOut.payload));
 
     // Raw-recurrence + recurrent-state verification against the CPU reference.
-    uint32_t rawNonfinite = 0, rawNonmatch = 0; double maxRawErr = 0.0, maxStateErr = 0.0;
+    // maxRecStateErr is the recurrent-state numerical error vs the CPU reference
+    // (reported separately by Fixture C). The state-preservation metric
+    // (maxStatePresErr, M1) is computed after the norm dispatch.
+    uint32_t rawNonfinite = 0, rawNonmatch = 0; double maxRawErr = 0.0, maxRecStateErr = 0.0;
     for (uint64_t e = 0; e < nOut; ++e) {
       double got = outp[e];
       double exp = raw.final_out[e];
@@ -1049,7 +1067,7 @@ int main(int argc, char **argv) {
       if (!std::isfinite(got)) { ++rawNonfinite; }
       else {
         double diff = std::abs(got - exp);
-        if (diff > maxStateErr) maxStateErr = diff;
+        if (diff > maxRecStateErr) maxRecStateErr = diff;
         if (!within_tol(got, exp)) ++rawNonmatch;
       }
     }
@@ -1072,6 +1090,12 @@ int main(int argc, char **argv) {
       gChecked += verify_guards(l.out, pCorrupt, sCorrupt);
       guardCorrupt += pCorrupt + sCorrupt;
     }
+
+    // M1 (pre-norm): snapshot the recurrent state produced by rec_s4, captured
+    // just before the norm dispatch. The norm shader only writes out_, so the
+    // recurrent state must survive the norm bit-for-bit (maxStatePresErr == 0).
+    std::vector<float> stateBefore(nState);
+    std::memcpy(stateBefore.data(), statep, sizeof(float) * nState);
 
     // norm_reference (None, eps=1e-5) against the captured raw.
     std::vector<uint16_t> normWv2((uint64_t)V_HEADS * 128u, (uint16_t)0x3F80);
@@ -1104,17 +1128,44 @@ int main(int argc, char **argv) {
       }
     }
 
+    // M1 (post-norm): read the recurrent state back AFTER the norm dispatch and
+    // compare bit-for-bit against the pre-norm snapshot. The norm only writes
+    // out_, so the state must be unchanged (maxStatePresErr == 0).
+    std::vector<float> stateAfter(nState);
+    std::memcpy(stateAfter.data(), statep, sizeof(float) * nState);
+    double maxStatePresErr = 0.0;
+    for (uint64_t e = 0; e < nState; ++e) {
+      double d = std::abs(double(stateAfter[e]) - double(stateBefore[e]));
+      if (d > maxStatePresErr) maxStatePresErr = d;
+    }
+
+    // M1 (post-norm): recheck the guards AFTER the norm dispatch (the norm wrote
+    // to out_ in-place). Post-norm guard corruption must also be zero.
+    uint32_t postGuardCorrupt = 0;
+    uint64_t postChecked = 0;
+    {
+      uint32_t pCorrupt = 0, sCorrupt = 0;
+      postChecked += verify_guards(l.stateOut, pCorrupt, sCorrupt);
+      postGuardCorrupt += pCorrupt + sCorrupt;
+      postChecked += verify_guards(l.stateIn, pCorrupt, sCorrupt);
+      postGuardCorrupt += pCorrupt + sCorrupt;
+      postChecked += verify_guards(l.out, pCorrupt, sCorrupt);
+      postGuardCorrupt += pCorrupt + sCorrupt;
+    }
+
     bool d2_raw_ok = (rawNonfinite == 0) && (rawNonmatch == 0);
     bool d2_norm_ok = (normNonfinite == 0) && (normNonmatch == 0);
-    bool d2_ok = d2_raw_ok && d2_norm_ok && (guardCorrupt == 0);
+    bool d2_ok = d2_raw_ok && d2_norm_ok && (maxStatePresErr == 0.0) &&
+                 (guardCorrupt == 0) && (postGuardCorrupt == 0);
     std::printf("ornith_gdn_norm [D2 integrated (T=4)]: "
                 "raw: matched<=tol=%llu nonfinite=%u nonmatch=%u maxErr=%g  "
                 "norm: matched<=tol=%llu nonfinite=%u nonmatch=%u maxErr=%g  "
-                "guardCorrupt=%u  %s\n",
+                "maxStateErr=%g  preGuard=%u postGuard=%u  %s\n",
                 (unsigned long long)(nOut + nState - rawNonmatch - rawNonfinite),
                 rawNonfinite, rawNonmatch, maxRawErr,
                 (unsigned long long)((uint64_t)4u * V_HEADS * 128 - normNonmatch - normNonfinite),
-                normNonfinite, normNonmatch, maxNormErr, guardCorrupt,
+                normNonfinite, normNonmatch, maxNormErr,
+                maxStatePresErr, guardCorrupt, postGuardCorrupt,
                 d2_ok ? "PASS" : "FAIL");
     all_ok &= d2_ok;
 
@@ -1153,16 +1204,17 @@ int main(int argc, char **argv) {
     all_ok &= nz_ok;
   }
 
-  // M3: guard detection must flag injected sentinel corruption (all 256 prefix
-  // bytes) and pass on clean guards.
+  // M3: guard detection must flag injected sentinel corruption on BOTH the
+  // prefix AND the suffix (independent), and pass on clean guards. verify_guards
+  // returns the total guard bytes checked (2*GUARD_BYTES: 256 prefix + 256 suffix).
   {
     uint32_t pCorrupt = 0, sCorrupt = 0; uint64_t checked = 0;
 
-    // clean buffer: sentinels intact -> zero corruption, all bytes checked
+    // clean buffer: sentinels intact -> zero corruption, all guard bytes checked
     guard::GuardedBuffer clean = guard::make(g, 64u, "cpu-clean");
     checked += verify_guards(clean, pCorrupt, sCorrupt);
     bool clean_ok = (pCorrupt == 0) && (sCorrupt == 0) &&
-                    (checked == guard::GUARD_BYTES);
+                    (checked == 2u * guard::GUARD_BYTES);
     g.free(clean.base);
 
     // corrupted prefix -> detect all 256 prefix sentinel bytes
@@ -1173,13 +1225,24 @@ int main(int argc, char **argv) {
       prefixBytes[i] = (uint8_t)(guard::kPrefixSentinel + 1);
     }
     checked += verify_guards(corrupt, cpCorrupt, csCorrupt);
-    bool corrupt_ok = (cpCorrupt == guard::GUARD_BYTES) && (csCorrupt == 0);
+    bool prefix_ok = (cpCorrupt == guard::GUARD_BYTES) && (csCorrupt == 0);
     g.free(corrupt.base);
 
-    std::printf("ornith_gdn_cpu [M3 guard detection]: clean=(%s) corrupt=(%s)  %s\n",
-        clean_ok ? "PASS" : "FAIL", corrupt_ok ? "PASS" : "FAIL",
-        (clean_ok && corrupt_ok) ? "PASS" : "FAIL");
-    all_ok &= (clean_ok && corrupt_ok);
+    // corrupted suffix -> detect all 256 suffix sentinel bytes (independent check)
+    guard::GuardedBuffer sCorruptBuf = guard::make(g, 64u, "cpu-scorrupt");
+    uint32_t spCorrupt = 0, scCorrupt = 0;
+    auto *suffixBytes = reinterpret_cast<uint8_t *>(sCorruptBuf.payload) + 64u;
+    for (uint64_t i = 0; i < guard::GUARD_BYTES; ++i) {
+      suffixBytes[i] = (uint8_t)(guard::kSuffixSentinel + 1);
+    }
+    checked += verify_guards(sCorruptBuf, spCorrupt, scCorrupt);
+    bool suffix_ok = (scCorrupt == guard::GUARD_BYTES) && (spCorrupt == 0);
+    g.free(sCorruptBuf.base);
+
+    std::printf("ornith_gdn_cpu [M3 guard detection]: clean=(%s) prefix=(%s) suffix=(%s)  %s\n",
+        clean_ok ? "PASS" : "FAIL", prefix_ok ? "PASS" : "FAIL", suffix_ok ? "PASS" : "FAIL",
+        (clean_ok && prefix_ok && suffix_ok) ? "PASS" : "FAIL");
+    all_ok &= (clean_ok && prefix_ok && suffix_ok);
   }
 
   std::printf("ornith_gdn_recurrence: %s\n", all_ok ? "ALL PASS" : "FAIL");
