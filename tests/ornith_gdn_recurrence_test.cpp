@@ -1,5 +1,7 @@
-// GDN split-sequential-recurrence (gdn_rec_s4) numerical integration test
-// (Phase 3B.4E.2A.2), analytical Fixture A (T=1) only.
+// GDN split-sequential-recurrence (gdn_rec_s4) numerical integration test.
+// Phase 3B.4E.2C.1B — Analytical GDN State Continuity Verification: extends the
+// verified standalone GDN recurrence harness (Phase 3B.4E.2A.2, Fixture A) with
+// analytical Fixture B (two-token state continuity), preserving Fixture A.
 //
 // Verifies the gdn_rec_s4.comp kernel on the genuine AMD Radeon 780M:
 //   * split over 4 workgroups per head (SPL=4), 4 subgroups per WG, 32-lane
@@ -18,6 +20,16 @@
 // Expected (one timestep, zero initial state):
 //   S_new[d,j] = 0.5*V[j];   S_new[e,j] = 0 for e != d
 //   raw_output[j] = 0.5*V[j]   (before RMSNorm / SiLU gate)
+//
+// Analytical Fixture B (two tokens, identical Q/K/V from Fixture A;
+// initialState=zero; alpha=beta=alog=dtb=0 => g=0.5, beta=0.5):
+//   Token 1: S1 = 0.5*V ;  O1 = 0.5*V
+//   Token 2: S_decay = 0.25*V ; prediction = 0.25*V ; delta = 0.375*V ;
+//            S2 = 0.625*V ;  O2 = 0.625*V
+//   All unselected state rows remain exactly zero.
+//   - Single dispatch (T=2): state carried across the shader's t-loop.
+//   - Sequential dispatch (T=1, T=1): first GPU dispatch's updated SOut fed back
+//     as the second dispatch's stateIn; no state reset between tokens.
 //
 // CPU reference consumes an IMMUTABLE copy of the initial state + the actual
 // uploaded FP32 inputs; the reference is computed BEFORE the GPU dispatch. The
@@ -83,7 +95,6 @@ constexpr uint32_t C = 2u * QK_HEADS * 128u + V_HEADS * 128u;  // 8192
 constexpr uint32_t GATE_W = 4096u;
 constexpr uint32_t GATE_STRIDE = 4096u;
 constexpr uint32_t AB_W = 2u * V_HEADS;  // 64 (alpha [0,32) + beta [32,64))
-constexpr uint32_t T = 1u;
 constexpr uint32_t SPL = 4u;
 constexpr uint32_t GDN_SPL_DISPATCH = V_HEADS * SPL;  // 128 workgroups for rec
 
@@ -96,7 +107,7 @@ struct Layout {
   vk::Buffer qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate;
 };
 
-static Layout allocate(vk::Gpu &g) {
+static Layout allocate(vk::Gpu &g, uint32_t T) {
   Layout l{};
   l.qkv = g.alloc_host((uint64_t)T * C * 4, "qkv");
   l.ab = g.alloc_host((uint64_t)T * AB_W * 4, "ab");
@@ -129,7 +140,7 @@ struct RecRef {
   std::vector<float> final_state; // final recurrent state (post-recurrence)
 };
 
-static void reference(const Layout &l, uint32_t h, uint32_t j,
+static void reference(const Layout &l, uint32_t h, uint32_t j, uint32_t T,
                       const std::vector<float> &initState, RecRef &raw) {
   const uint32_t kh = h / (V_HEADS / QK_HEADS);  // generic QWEN4=0
 
@@ -145,91 +156,103 @@ static void reference(const Layout &l, uint32_t h, uint32_t j,
   for (uint32_t e = 0; e < VALUE; ++e)
     S[e] = double(initState[(uint64_t(hBase) + (uint64_t(e) * 128) + j)]);
 
-  const uint64_t qRow = (uint64_t(0) * C);  // T=1, only timestep 0
-  const uint64_t abRow = (uint64_t(0) * AB_W);
-  const uint64_t aRow = (uint64_t(0) * 64);
-  const uint64_t dtRow = (uint64_t(0) * 64);
+  for (uint32_t t = 0; t < T; ++t) {
+    const uint64_t qRow = (uint64_t(t) * C);
+    const uint64_t abRow = (uint64_t(t) * AB_W);
 
-  const float a = ab[(uint64_t(abRow) + h)];
-  const float b = ab[(uint64_t(abRow) + V_HEADS + h)];
-  const float dtb_v = dtb[(uint64_t(dtRow) + h)];
+    const float a = ab[(uint64_t(abRow) + h)];
+    const float b = ab[(uint64_t(abRow) + V_HEADS + h)];
+    const float dtb_v = dtb[(uint64_t(h))];
 
-  // Matches the rec_s4 shader (common.glsl):
-  //   alog = exp(alog_buffer[h]);  g = exp(-alog * softplus(a + dtb));
-  //   beta = sigmoid(b).
-  const double ap = a + dtb_v;
-  const double softplus = (ap > 20.0) ? ap : std::log1p(std::exp(ap));
-  const double alog_v = std::exp(alog[(uint64_t(aRow) + h)]);
-  const double g = std::exp(-alog_v * softplus);
-  const double beta = 1.0 / (1.0 + std::exp(-b));
+    // Matches the rec_s4 shader (common.glsl):
+    //   alog = exp(alog_buffer[h]);  g = exp(-alog * softplus(a + dtb));
+    //   beta = sigmoid(b).
+    const double ap = a + dtb_v;
+    const double softplus = (ap > 20.0) ? ap : std::log1p(std::exp(ap));
+    const double alog_v = std::exp(alog[(uint64_t(h))]);
+    const double g = std::exp(-alog_v * softplus);
+    const double beta = 1.0 / (1.0 + std::exp(-b));
 
-  // S <- g*S (decay on the whole column).
-  for (uint32_t e = 0; e < KEY; ++e)
-    S[e] *= g;
-  // kv = <K2, S>, K2 at qkv[(qkHeads+kh)*128 + e].
-  double kv = 0.0;
-  for (uint32_t e = 0; e < KEY; ++e)
-    kv += double(qkv[(uint64_t(qRow + (QK_HEADS + kh) * 128 + e))]) * double(S[e]);
-  // v at qkv[(tt*C) + 2*qkHeads*128 + h*128 + j].
-  double v = double(qkv[(uint64_t(qRow + 2u * QK_HEADS * 128 + h * 128 + j))]);
-  // delta = (v - kv)*beta.
-  double delta = (v - kv) * beta;
-  // S <- S + K2*delta, K2 at qkv[(tt*C) + (qkHeads+kh)*128 + e].
-  for (uint32_t e = 0; e < KEY; ++e)
-    S[e] += double(qkv[(uint64_t(qRow + (QK_HEADS + kh) * 128 + e))]) * delta;
+    // S <- g*S (decay on the whole column).
+    for (uint32_t e = 0; e < KEY; ++e)
+      S[e] *= g;
+    // kv = <K2, S>, K2 at qkv[qRow + (qkHeads+kh)*128 + e].
+    double kv = 0.0;
+    for (uint32_t e = 0; e < KEY; ++e)
+      kv += double(qkv[(uint64_t(qRow + (QK_HEADS + kh) * 128 + e))]) * double(S[e]);
+    // v at qkv[qRow + 2*qkHeads*128 + h*128 + j].
+    double v = double(qkv[(uint64_t(qRow + 2u * QK_HEADS * 128 + h * 128 + j))]);
+    // delta = (v - kv)*beta.
+    double delta = (v - kv) * beta;
+    // S <- S + K2*delta, K2 at qkv[qRow + (qkHeads+kh)*128 + e].
+    for (uint32_t e = 0; e < KEY; ++e)
+      S[e] += double(qkv[(uint64_t(qRow + (QK_HEADS + kh) * 128 + e))]) * delta;
 
-  // final_state[e,j] = S[e].
+    // o = <K1, S>, K1 at qkv[qRow + kh*128 + e].
+    double o = 0.0;
+    for (uint32_t e = 0; e < KEY; ++e)
+      o += double(qkv[(uint64_t(qRow + kh * 128 + e))]) * double(S[e]);
+    raw.final_out[(uint64_t(t) * V_HEADS * 128 + uint64_t(h) * 128 + j)] = (float)o;
+  }
+
+  // final_state[e,j] = S[e] (after the last timestep).
   for (uint32_t e = 0; e < VALUE; ++e)
     raw.final_state[(uint64_t(h) * 128u * 128u + (uint64_t(e) * 128u) + j)] = (float)S[e];
-
-  // o = <K1, S>, K1 at qkv[(tt*C) + kh*128 + e].
-  double o = 0.0;
-  for (uint32_t e = 0; e < KEY; ++e)
-    o += double(qkv[(uint64_t(qRow + kh * 128 + e))]) * double(S[e]);
-  raw.final_out[(uint64_t(V_HEADS * 128u) * 0 + uint64_t(h) * 128u + j)] = (float)o;
 }
 
 // ---------------------------------------------------------------------------
 // Fixture A inputs: zero initial state; Q/K one-hot on the same dimension d per
 // key head; distinct deterministic V; alpha=0, beta=0, alog=0, dtb=0.
 // ---------------------------------------------------------------------------
-static void fill_fixture(const Layout &l, std::vector<float> &initState) {
+static void fill_fixture(const Layout &l, uint32_t T, std::vector<float> &initState) {
   auto *qkv = reinterpret_cast<float *>(static_cast<char *>(l.qkv.map));
   auto *ab = reinterpret_cast<float *>(static_cast<char *>(l.ab.map));
   auto *alog = reinterpret_cast<float *>(static_cast<char *>(l.alog.map));
   auto *dtb = reinterpret_cast<float *>(static_cast<char *>(l.dtb.map));
   auto *gate = reinterpret_cast<float *>(static_cast<char *>(l.gate.map));
 
-  // Zero initial state (immutable copy for CPU reference).
-  std::memset(static_cast<char *>(l.stateIn.map), 0,
-              sizeof(float) * (uint64_t)V_HEADS * 128u * 128u);
+  // Immutable initial state (zero for Fixture A / single-dispatch; previous
+  // SOut for the sequential second dispatch). Written to stateIn and copied for
+  // the CPU reference; stateOut is cleared before the dispatch.
+  const uint64_t stateSize = (uint64_t)V_HEADS * 128u * 128u;
+  std::memcpy(static_cast<char *>(l.stateIn.map), initState.data(),
+              sizeof(float) * stateSize);
   std::memset(static_cast<char *>(l.stateOut.map), 0,
-              sizeof(float) * (uint64_t)V_HEADS * 128u * 128u);
-  std::memcpy(initState.data(), static_cast<char *>(l.stateIn.map),
-              sizeof(float) * (uint64_t)V_HEADS * 128u * 128u);
+              sizeof(float) * stateSize);
 
   // qkv: K1, K2 one-hot on the same dimension d per key head; distinct V per
-  // column j. d = j (so K1/K2 are one-hot on dimension j for key head kh).
-  for (uint32_t kh = 0; kh < QK_HEADS; ++kh) {
-    for (uint32_t h = 0; h < V_HEADS; ++h) {
-      for (uint32_t j = 0; j < VALUE; ++j) {
-        const uint32_t d = j;  // one-hot dimension = column index
-        for (uint32_t e = 0; e < KEY; ++e) {
-          const float k = (e == d) ? 1.0f : 0.0f;
-          qkv[(uint64_t(kh * 128 + e))] = k;                  // K1 row kh*128+e
-          qkv[(uint64_t((QK_HEADS + kh) * 128 + e))] = k;     // K2 row (qkHeads+kh)*128+e
+  // column j. Filled for EVERY timestep block (shader reads qkv at t*C + ...).
+  // d = j (so K1/K2 are one-hot on dimension j for key head kh).
+  for (uint32_t t = 0; t < T; ++t) {
+    const uint64_t qBase = (uint64_t(t) * C);
+    for (uint32_t kh = 0; kh < QK_HEADS; ++kh) {
+      for (uint32_t h = 0; h < V_HEADS; ++h) {
+        for (uint32_t j = 0; j < VALUE; ++j) {
+          const uint32_t d = j;  // one-hot dimension = column index
+          for (uint32_t e = 0; e < KEY; ++e) {
+            const float k = (e == d) ? 1.0f : 0.0f;
+            qkv[qBase + (kh * 128 + e)] = k;                  // K1 row kh*128+e
+            qkv[qBase + (QK_HEADS + kh) * 128 + e] = k;       // K2 row (qkHeads+kh)*128+e
+          }
+          // distinct deterministic V per column: v[j] = 0.1 + 0.01*(j%100)
+          qkv[qBase + 2u * QK_HEADS * 128 + h * 128 + j] = 0.1f + 0.01f * (float)(j % 100);
         }
-        // distinct deterministic V per column: v[j] = 0.1 + 0.01*(j%100)
-        qkv[(uint64_t(2u * QK_HEADS * 128 + h * 128 + j))] = 0.1f + 0.01f * (float)(j % 100);
       }
     }
   }
-  // ab: alpha = 0, beta = 0 (per head). alog = 0, dtb = 0 (per head).
+  // ab: alpha = 0, beta = 0 (per head), filled for every timestep block
+  // (shader reads ab at t*2*vHeads + ...). alog = 0, dtb = 0 (per head), shared
+  // across all timesteps (shader reads alog.h / dtb.h with no t).
+  for (uint32_t t = 0; t < T; ++t) {
+    const uint64_t abBase = (uint64_t(t) * AB_W);
+    for (uint32_t h = 0; h < V_HEADS; ++h) {
+      ab[abBase + h] = 0.0f;                        // alpha a[h]
+      ab[abBase + V_HEADS + h] = 0.0f;              // beta b[h]
+    }
+  }
   for (uint32_t h = 0; h < V_HEADS; ++h) {
-    ab[(uint64_t(h))] = 0.0f;                        // alpha a[h]
-    ab[(uint64_t(V_HEADS + h))] = 0.0f;              // beta b[h]
-    alog[(uint64_t(h))] = 0.0f;
-    dtb[(uint64_t(h))] = 0.0f;
+    alog[h] = 0.0f;
+    dtb[h] = 0.0f;
   }
   // Gate: deterministic per (h,d), nonzero so output is not identically zero.
   for (uint32_t h = 0; h < V_HEADS; ++h) {
@@ -254,14 +277,23 @@ static bool within_tol(double got, double exp) {
 }
 
 // ---------------------------------------------------------------------------
-// Run one process: dispatch rec_s4 on the genuine 780M, compare output(4096) +
-// state(524288) + guard against the CPU reference.
+// Run one dispatch: dispatch rec_s4 on the genuine 780M, compare output(4096) +
+// state(524288) + guard against the CPU reference. T and the immutable initial
+// state (zero, or a previous dispatch's SOut) are supplied by the caller.
 // ---------------------------------------------------------------------------
-static int run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t *total, uint32_t *matched,
-                    uint32_t *nonfinite, uint32_t *nonmatch, double *maxErr) {
-  Layout l = allocate(g);
-  std::vector<float> initState((uint64_t)V_HEADS * 128u * 128u);
-  fill_fixture(l, initState);
+struct RunResult {
+  uint32_t total;
+  std::vector<float> out;      // GPU output (T * vHeads * 128)
+  std::vector<float> state;    // GPU stateOut (vHeads * 128 * 128)
+  uint32_t matched, nonfinite, nonmatch, guardCorrupt;
+  double maxErr;
+};
+
+static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
+                          const std::vector<float> &initialState) {
+  Layout l = allocate(g, T);
+  std::vector<float> initCopy = initialState;
+  fill_fixture(l, T, initCopy);
 
   // CPU reference computed BEFORE the GPU dispatch, from the immutable initial
   // state + the actual uploaded inputs.
@@ -272,7 +304,7 @@ static int run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t *total, ui
   std::memset(raw.final_state.data(), 0, sizeof(float) * raw.final_state.size());
   for (uint32_t h = 0; h < V_HEADS; ++h)
     for (uint32_t j = 0; j < VALUE; ++j)
-      reference(l, h, j, initState, raw);
+      reference(l, h, j, T, initCopy, raw);
 
   // RecSPush push struct (device addresses the shader reads).
   RecSPush rs{};
@@ -321,49 +353,54 @@ static int run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t *total, ui
     }
   }
 
-  *total = (uint32_t)(nOut + nState);
-  *matched = 0; *nonfinite = 0; *nonmatch = 0; *maxErr = 0.0;
+  RunResult r{};
+  r.total = (uint32_t)(nOut + nState);
+  r.matched = 0; r.nonfinite = 0; r.nonmatch = 0; r.maxErr = 0.0;
+  r.guardCorrupt = guardCorrupt;
 
   // Compare output (4096) + state (524288).
   for (uint64_t e = 0; e < nOut; ++e) {
     double got = outp[e];
     double exp = raw.final_out[e];
     if (!std::isfinite(got)) {
-      ++*nonfinite;
+      ++r.nonfinite;
     } else if (!within_tol(got, exp)) {
-      ++*nonmatch;
+      ++r.nonmatch;
       double diff = std::abs(got - exp);
-      if (diff > *maxErr) *maxErr = diff;
+      if (diff > r.maxErr) r.maxErr = diff;
     } else {
-      ++*matched;
+      ++r.matched;
     }
   }
   for (uint64_t e = 0; e < nState; ++e) {
     double got = statep[e];
     double exp = raw.final_state[e];
     if (!std::isfinite(got)) {
-      ++*nonfinite;
+      ++r.nonfinite;
     } else if (!within_tol(got, exp)) {
-      ++*nonmatch;
+      ++r.nonmatch;
       double diff = std::abs(got - exp);
-      if (diff > *maxErr) *maxErr = diff;
+      if (diff > r.maxErr) r.maxErr = diff;
     } else {
-      ++*matched;
+      ++r.matched;
     }
   }
 
-  std::printf("ornith_gdn_recurrence: out=4096 state=524288  matched(<=tol)=%u "
+  r.out.assign(outp, outp + nOut);
+  r.state.assign(statep, statep + nState);
+
+  std::printf("ornith_gdn_recurrence: T=%u out=%llu state=%llu  matched(<=tol)=%u "
               "nonfinite=%u nonmatch=%u guardCorrupt=%u maxErr=%g\n",
-              *matched, *nonfinite, *nonmatch, guardCorrupt, *maxErr);
+              T, (unsigned long long)nOut, (unsigned long long)nState,
+              r.matched, r.nonfinite, r.nonmatch, guardCorrupt, r.maxErr);
 
   g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
   g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
 
   if (guardCorrupt) {
     std::fprintf(stderr, "ornith_gdn_recurrence: FAIL guard corruption (%u)\n", guardCorrupt);
-    return 1;
   }
-  return (*nonfinite || *nonmatch) ? 1 : 0;
+  return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -408,12 +445,43 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  uint32_t total = 0, matched = 0, nonfinite = 0, nonmatch = 0;
-  double maxErr = 0.0;
-  int rc = run_once(g, recPipe, &total, &matched, &nonfinite, &nonmatch, &maxErr);
+  // Shared zero initial state (vHeads * 128 * 128).
+  const uint64_t nState = (uint64_t)V_HEADS * 128u * 128u;
+  std::vector<float> zeroState((uint64_t)nState);
+  std::memset(zeroState.data(), 0, sizeof(float) * zeroState.size());
 
-  std::printf("ornith_gdn_recurrence: total=%u matched=%u nonfinite=%u nonmatch=%u maxErr=%g\n",
-              total, matched, nonfinite, nonmatch, maxErr);
-  std::printf("ornith_gdn_recurrence: %s\n", (rc == 0) ? "PASS" : "FAIL");
-  return rc;
+  auto pass = [](const RunResult &r, const char *label) -> bool {
+    bool ok = (r.guardCorrupt == 0) && (r.nonfinite == 0) && (r.nonmatch == 0);
+    std::printf("ornith_gdn_recurrence [%s]: matched=%u nonfinite=%u nonmatch=%u "
+                "guardCorrupt=%u maxErr=%g  %s\n", label, r.matched, r.nonfinite,
+                r.nonmatch, r.guardCorrupt, r.maxErr, ok ? "PASS" : "FAIL");
+    return ok;
+  };
+
+  bool all_ok = true;
+
+  // Fixture A: T=1, zero initial state (verified standalone recurrence).
+  {
+    RunResult r = run_once(g, recPipe, 1u, zeroState);
+    all_ok &= pass(r, "Fixture A (T=1)");
+  }
+
+  // Fixture B single dispatch: T=2, zero initial state. State carried across
+  // the shader's t-loop internally.
+  {
+    RunResult r = run_once(g, recPipe, 2u, zeroState);
+    all_ok &= pass(r, "Fixture B single (T=2)");
+  }
+
+  // Fixture B sequential dispatch: two separate T=1 dispatches. The first
+  // dispatch's SOut is fed back as the second's stateIn (no reset).
+  {
+    RunResult r1 = run_once(g, recPipe, 1u, zeroState);
+    all_ok &= pass(r1, "Fixture B seq step 1");
+    RunResult r2 = run_once(g, recPipe, 1u, r1.state);
+    all_ok &= pass(r2, "Fixture B seq step 2");
+  }
+
+  std::printf("ornith_gdn_recurrence: %s\n", all_ok ? "ALL PASS" : "FAIL");
+  return all_ok ? 0 : 1;
 }
