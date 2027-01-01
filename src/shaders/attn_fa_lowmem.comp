@@ -120,8 +120,12 @@ void main() {
   acc1 = 0.0;
   ldenom = 0.0;
 
-  // Every valid causal key: k <= t (inclusive self-attention).
-  uint kMax = t;
+  // Every valid causal key: k <= pos0 + t (inclusive self-attention). `k_at`
+  // indexes the KV cache by the ABSOLUTE row `k`, so the causal window of the
+  // query token at absolute position `pos0 + t` is rows `0 .. (pos0 + t)`.
+  // `kMax = t` read rows `0 .. t` and missed the preceding cached keys when
+  // `pos0 > 0` (causal boundary defect).
+  uint kMax = p.pos0 + t;
 
   for (uint k = 0u; k <= kMax; ++k) {
     // 1) Per-invocation Q dot K partial over the two assigned head dims.

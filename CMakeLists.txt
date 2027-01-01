@@ -230,6 +230,20 @@ target_include_directories(ornith_fa_lowmem_audit PRIVATE ${CMAKE_SOURCE_DIR}/sr
 if(MSVC)
   target_compile_options(ornith_fa_lowmem_audit PRIVATE /W3)
 endif()
+# ornith_fa_production_test: production low-memory FA numerical integration test
+# (Phase 3B.4D.2B). Exercises the SAME shared dispatch helper as the production
+# engine (src/qwen4.cpp, qwen4_record_qsa_layer): eng::record_fa_lowmem, via
+# src/fa_lowmem_dispatch.hpp. Verifies the exact 80-byte FaPush ABI, specialization
+# {1u,0u}, GQA NH=16/NKV=2, and the causal window k=0..(pos0+t). Dispatches with the
+# PRODUCTION gateStride = QW = 9216 (not the 4096 NH*HDIM stride of the raw-shader
+# tests). Fixtures A-D (pos0/capacity/gate scenarios). Test + vk.cpp, links -lvulkan.
+# exit 0 on exact (<=1 FP16 ULP) match.
+add_executable(ornith_fa_production_test tests/ornith_fa_production_test.cpp src/vk.cpp)
+target_link_libraries(ornith_fa_production_test PRIVATE Vulkan::Vulkan)
+target_include_directories(ornith_fa_production_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+  target_compile_options(ornith_fa_production_test PRIVATE /W3)
+endif()
 # gpu_shi3_smoke_test: native Windows Vulkan SHI3-G8 mat-vec smoke test (Phase 3B.3B.2).
 # test + vk.cpp, links -lvulkan. Decodes genuine SHI3-G8 packed weights on the
 # AMD Radeon 780M via a compiled SPIR-V pipeline (shi3_g8.comp) and verifies the
