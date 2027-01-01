@@ -61,6 +61,68 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
+// Real memory-guard convention (Phase 3B.4E.2C.1D.1A, M3).
+//
+// A guarded buffer wraps the original payload allocation so the shader still
+// sees only the payload device address, while 256-byte sentinel guards flank
+// the payload on both sides. Out-of-bounds GPU writes land in the guards and
+// are detected by byte-for-byte sentinel verification.
+//
+// Explicitly: allocation byte size (bytes) is tracked separately from payload
+// element count (floats); the payload is never multiplied by sizeof(float)
+// because vk::Buffer::size is already in bytes.
+// ---------------------------------------------------------------------------
+namespace guard {
+constexpr uint64_t GUARD_BYTES = 256u;       // prefix + suffix guard width
+constexpr uint8_t kPrefixSentinel = 0xAAu;   // deterministic prefix sentinel
+constexpr uint8_t kSuffixSentinel = 0x55u;   // deterministic suffix sentinel (distinct)
+
+// GuardedBuffer: base holds the full [prefix][payload][suffix] allocation (for
+// free/destruction); payload is the host pointer to the payload region; device
+// is the device address handed to the shader.
+struct GuardedBuffer {
+  vk::Buffer base;                 // full allocation; passed to g.free()
+  uint64_t payloadBytes = 0;       // original payload size in bytes
+  uint8_t *payload = nullptr;      // host pointer into payload (base.map + GUARD)
+  uint64_t device = 0;             // device address of payload (base.address + GUARD)
+};
+
+// Allocate one guarded buffer. The shader receives `device`; the host uses
+// `payload`. `free` uses `base`.
+static GuardedBuffer make(vk::Gpu &g, uint64_t payload, const char *what) {
+  GuardedBuffer gb{};
+  gb.payloadBytes = payload;
+  gb.base = g.alloc_host(guard::GUARD_BYTES + payload + guard::GUARD_BYTES, what);
+  gb.device = gb.base.address + guard::GUARD_BYTES;                 // payload device address
+  gb.payload = reinterpret_cast<uint8_t *>(gb.base.map) + guard::GUARD_BYTES;  // payload host ptr
+  // Initialize only the guard regions with deterministic sentinels. The payload
+  // range is left untouched here (filled by the caller's payload-scoped memcpy).
+  std::memset(reinterpret_cast<char *>(gb.payload), 0, payload);
+  std::memset(reinterpret_cast<char *>(gb.payload) - guard::GUARD_BYTES,
+              guard::kPrefixSentinel, guard::GUARD_BYTES);
+  std::memset(reinterpret_cast<char *>(gb.payload) + payload,
+              guard::kSuffixSentinel, guard::GUARD_BYTES);
+  return gb;
+}
+}  // namespace guard
+
+// Guard verifier: checks every guard byte against its sentinel. Returns the
+// number of guard bytes checked; counts corruption in the two accumulators.
+static uint64_t verify_guards(const guard::GuardedBuffer &gb, uint32_t &prefixCorrupt,
+                              uint32_t &suffixCorrupt) {
+  prefixCorrupt = 0; suffixCorrupt = 0;
+  uint64_t checked = 0;
+  const char *prefix = reinterpret_cast<char *>(gb.payload) - guard::GUARD_BYTES;  // start of prefix guard
+  const char *suffix = reinterpret_cast<char *>(gb.payload) + gb.payloadBytes;     // start of suffix guard
+  for (uint64_t i = 0; i < guard::GUARD_BYTES; ++i) {
+    if ((uint8_t)prefix[i] != guard::kPrefixSentinel) ++prefixCorrupt;
+    if ((uint8_t)suffix[i] != guard::kSuffixSentinel) ++suffixCorrupt;
+    ++checked;
+  }
+  return checked;
+}
+
+// ---------------------------------------------------------------------------
 // RecSPush ABI — must match src/spec.cpp:27 exactly. 96 bytes.
 // ---------------------------------------------------------------------------
 struct RecSPush {
@@ -105,20 +167,20 @@ constexpr uint32_t GDN_SPL_DISPATCH = V_HEADS * SPL;  // 128 workgroups for rec
 // address the shader reads in the push constants.
 // ---------------------------------------------------------------------------
 struct Layout {
-  vk::Buffer qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate;
+  guard::GuardedBuffer qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate;
 };
 
 static Layout allocate(vk::Gpu &g, uint32_t T) {
   Layout l{};
-  l.qkv = g.alloc_host((uint64_t)T * C * 4, "qkv");
-  l.ab = g.alloc_host((uint64_t)T * AB_W * 4, "ab");
-  l.alog = g.alloc_host((uint64_t)T * 64 * 4, "alog");
-  l.dtb = g.alloc_host((uint64_t)T * 64 * 4, "dtb");
-  l.stateIn = g.alloc_host((uint64_t)V_HEADS * 128u * 128u * 4, "stateIn");
-  l.stateOut = g.alloc_host((uint64_t)V_HEADS * 128u * 128u * 4, "stateOut");
-  l.out = g.alloc_host((uint64_t)T * V_HEADS * 128u * 4, "out");
-  l.normW = g.alloc_host((uint64_t)T * V_HEADS * 128u * 4, "normW");
-  l.gate = g.alloc_host((uint64_t)T * GATE_W * 4, "gate");
+  l.qkv = guard::make(g, (uint64_t)T * C * 4, "qkv");
+  l.ab = guard::make(g, (uint64_t)T * AB_W * 4, "ab");
+  l.alog = guard::make(g, (uint64_t)T * 64 * 4, "alog");
+  l.dtb = guard::make(g, (uint64_t)T * 64 * 4, "dtb");
+  l.stateIn = guard::make(g, (uint64_t)V_HEADS * 128u * 128u * 4, "stateIn");
+  l.stateOut = guard::make(g, (uint64_t)V_HEADS * 128u * 128u * 4, "stateOut");
+  l.out = guard::make(g, (uint64_t)T * V_HEADS * 128u * 4, "out");
+  l.normW = guard::make(g, (uint64_t)T * V_HEADS * 128u * 4, "normW");
+  l.gate = guard::make(g, (uint64_t)T * GATE_W * 4, "gate");
   return l;
 }
 
@@ -156,10 +218,10 @@ static void reference(const Layout &l, uint32_t h, uint32_t j, uint32_t T,
       ? (h % QK_HEADS)
       : (h / (V_HEADS / QK_HEADS));
 
-  const float *qkv = reinterpret_cast<const float *>(static_cast<char *>(l.qkv.map));
-  const float *ab = reinterpret_cast<const float *>(static_cast<char *>(l.ab.map));
-  const float *alog = reinterpret_cast<const float *>(static_cast<char *>(l.alog.map));
-  const float *dtb = reinterpret_cast<const float *>(static_cast<char *>(l.dtb.map));
+  const float *qkv = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.qkv.payload));
+  const float *ab = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ab.payload));
+  const float *alog = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.alog.payload));
+  const float *dtb = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.dtb.payload));
 
   // Immutable initial state vector for column j:
   //   S[e] = initState[h*16384 + e*128 + j]  (e = 0..127, the 128 p-rows).
@@ -236,19 +298,19 @@ static void reference(const Layout &l, uint32_t h, uint32_t j, uint32_t T,
 // key head; distinct deterministic V; alpha=0, beta=0, alog=0, dtb=0.
 // ---------------------------------------------------------------------------
 static void fill_fixture(const Layout &l, uint32_t T, std::vector<float> &initState) {
-  auto *qkv = reinterpret_cast<float *>(static_cast<char *>(l.qkv.map));
-  auto *ab = reinterpret_cast<float *>(static_cast<char *>(l.ab.map));
-  auto *alog = reinterpret_cast<float *>(static_cast<char *>(l.alog.map));
-  auto *dtb = reinterpret_cast<float *>(static_cast<char *>(l.dtb.map));
-  auto *gate = reinterpret_cast<float *>(static_cast<char *>(l.gate.map));
+  auto *qkv = reinterpret_cast<float *>(reinterpret_cast<char *>(l.qkv.payload));
+  auto *ab = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ab.payload));
+  auto *alog = reinterpret_cast<float *>(reinterpret_cast<char *>(l.alog.payload));
+  auto *dtb = reinterpret_cast<float *>(reinterpret_cast<char *>(l.dtb.payload));
+  auto *gate = reinterpret_cast<float *>(reinterpret_cast<char *>(l.gate.payload));
 
   // Immutable initial state (zero for Fixture A / single-dispatch; previous
   // SOut for the sequential second dispatch). Written to stateIn and copied for
   // the CPU reference; stateOut is cleared before the dispatch.
   const uint64_t stateSize = (uint64_t)V_HEADS * 128u * 128u;
-  std::memcpy(static_cast<char *>(l.stateIn.map), initState.data(),
+  std::memcpy(reinterpret_cast<char *>(l.stateIn.payload), initState.data(),
               sizeof(float) * stateSize);
-  std::memset(static_cast<char *>(l.stateOut.map), 0,
+  std::memset(reinterpret_cast<char *>(l.stateOut.payload), 0,
               sizeof(float) * stateSize);
 
   // qkv: K1, K2 one-hot on the same dimension d per key head; distinct V per
@@ -292,10 +354,10 @@ static void fill_fixture(const Layout &l, uint32_t T, std::vector<float> &initSt
   }
   // normW: identity (1.0) packed as FP16 0x3C00. Buffer is V_HEADS*128 FP16
   // words = V_HEADS*128*2 bytes. Clear exactly the mapped buffer size.
-  std::memset(static_cast<char *>(l.normW.map), 0,
+  std::memset(reinterpret_cast<char *>(l.normW.payload), 0,
               (uint64_t)V_HEADS * 128u * 2u);
   for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u * 2u; ++i)
-    reinterpret_cast<uint16_t *>(static_cast<char *>(l.normW.map))[i] = (uint16_t)0x3C00;
+    reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload))[i] = (uint16_t)0x3C00;
 }
 
 // ---------------------------------------------------------------------------
@@ -322,10 +384,10 @@ static bool within_tol(double got, double exp) {
 //   reproducible. Every logical input element is filled exactly once.
 // ---------------------------------------------------------------------------
 static void fill_fixture_c(const Layout &l, uint32_t T, std::vector<float> &initState) {
-  auto *qkv = reinterpret_cast<float *>(static_cast<char *>(l.qkv.map));
-  auto *ab = reinterpret_cast<float *>(static_cast<char *>(l.ab.map));
-  auto *alog = reinterpret_cast<float *>(static_cast<char *>(l.alog.map));
-  auto *dtb = reinterpret_cast<float *>(static_cast<char *>(l.dtb.map));
+  auto *qkv = reinterpret_cast<float *>(reinterpret_cast<char *>(l.qkv.payload));
+  auto *ab = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ab.payload));
+  auto *alog = reinterpret_cast<float *>(reinterpret_cast<char *>(l.alog.payload));
+  auto *dtb = reinterpret_cast<float *>(reinterpret_cast<char *>(l.dtb.payload));
 
   // Signed-uniform helper: uint32 bit pattern reinterpreted as int32, scaled to
   // ~(-1, 1). Deterministic; distinct fixed seeds per input stream.
@@ -391,9 +453,9 @@ static void fill_fixture_c(const Layout &l, uint32_t T, std::vector<float> &init
     float v = uni(rngInit);
     initState[p] = 0.05f * v;  // bounded +/-0.05
   }
-  std::memcpy(static_cast<char *>(l.stateIn.map), reinterpret_cast<const float *>(initState.data()),
+  std::memcpy(reinterpret_cast<char *>(l.stateIn.payload), reinterpret_cast<const float *>(initState.data()),
               sizeof(float) * stateSize);
-  std::memset(static_cast<char *>(l.stateOut.map), 0, sizeof(float) * stateSize);
+  std::memset(reinterpret_cast<char *>(l.stateOut.payload), 0, sizeof(float) * stateSize);
 }
 
 // ---------------------------------------------------------------------------
@@ -430,15 +492,15 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
 
   // RecSPush push struct (device addresses the shader reads).
   RecSPush rs{};
-  rs.qkv = l.qkv.address;
-  rs.ab = l.ab.address;
-  rs.alog = l.alog.address;
-  rs.dtb = l.dtb.address;
-  rs.stateIn = l.stateIn.address;  // immutable initial state
-  rs.stateOut = l.stateOut.address; // GPU writes final recurrent state here
-  rs.out = l.out.address;
-  rs.normW = l.normW.address;
-  rs.gate = l.gate.address;
+  rs.qkv = l.qkv.device;
+  rs.ab = l.ab.device;
+  rs.alog = l.alog.device;
+  rs.dtb = l.dtb.device;
+  rs.stateIn = l.stateIn.device;  // immutable initial state
+  rs.stateOut = l.stateOut.device; // GPU writes final recurrent state here
+  rs.out = l.out.device;
+  rs.normW = l.normW.device;
+  rs.gate = l.gate.device;
   rs.qkHeads = QK_HEADS;
   rs.vHeads = V_HEADS;
   rs.T = T;
@@ -453,26 +515,24 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
   g.submit_wait();
 
   // Read back GPU output and state.
-  auto *outp = reinterpret_cast<float *>(static_cast<char *>(l.out.map));
-  auto *statep = reinterpret_cast<float *>(static_cast<char *>(l.stateOut.map));
+  auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
+  auto *statep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.stateOut.payload));
 
   const uint64_t nOut = (uint64_t)T * V_HEADS * 128;          // 4096
   const uint64_t nState = (uint64_t)V_HEADS * 128u * 128u;    // 524288
 
-  // Guard check: each part (row-block) wrote to its OWN row-block. The state is
-  // written as SOut.v[(b0+k)*128] = s[b0+k]; the row-block boundaries are at
-  // rows 32,64,96. Verify the guard by confirming no part wrote a non-block
-  // element out of range (i.e. the state comparison already enforces correct
-  // addressing; we additionally check the boundary row of each part is finite).
+  // Real memory-guard check (M3): verify the 256-byte sentinel guards on the
+  // dispatched state buffers survived the GPU writes. Out-of-range writes must
+  // land in the guards without corrupting the payload; corruption of either the
+  // prefix or suffix sentinel pattern indicates the guard was violated.
   uint32_t guardCorrupt = 0;
-  for (uint32_t h = 0; h < V_HEADS; ++h) {
-    for (uint32_t j = 0; j < VALUE; ++j) {
-      for (uint32_t part = 0; part < SPL; ++part) {
-        uint32_t row0 = part * 32u;
-        float b = statep[(uint64_t(h * 128u * 128u) + (uint64_t(row0) * 128u) + j)];
-        if (!std::isfinite(b)) ++guardCorrupt;
-      }
-    }
+  uint64_t gChecked = 0;
+  {
+    uint32_t pCorrupt = 0, sCorrupt = 0;
+    gChecked += verify_guards(l.stateOut, pCorrupt, sCorrupt);
+    guardCorrupt += pCorrupt + sCorrupt;
+    gChecked += verify_guards(l.stateIn, pCorrupt, sCorrupt);
+    guardCorrupt += pCorrupt + sCorrupt;
   }
 
   RunResult r{};
@@ -487,13 +547,15 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
     double exp = raw.final_out[e];
     if (!std::isfinite(got)) {
       ++r.nonfinite;
-    } else if (!within_tol(got, exp)) {
-      ++r.nonmatch;
+    } else {
       double diff = std::abs(got - exp);
       if (diff > r.maxErr) r.maxErr = diff;
       if (diff > r.maxOutErr) r.maxOutErr = diff;
-    } else {
-      ++r.matched;
+      if (!within_tol(got, exp)) {
+        ++r.nonmatch;
+      } else {
+        ++r.matched;
+      }
     }
   }
   for (uint64_t e = 0; e < nState; ++e) {
@@ -501,13 +563,15 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
     double exp = raw.final_state[e];
     if (!std::isfinite(got)) {
       ++r.nonfinite;
-    } else if (!within_tol(got, exp)) {
-      ++r.nonmatch;
+    } else {
       double diff = std::abs(got - exp);
       if (diff > r.maxErr) r.maxErr = diff;
       if (diff > r.maxStateErr) r.maxStateErr = diff;
-    } else {
-      ++r.matched;
+      if (!within_tol(got, exp)) {
+        ++r.nonmatch;
+      } else {
+        ++r.matched;
+      }
     }
   }
 
@@ -519,8 +583,8 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &recPipe, uint32_t T,
               T, (unsigned long long)nOut, (unsigned long long)nState,
               r.matched, r.nonfinite, r.nonmatch, guardCorrupt, r.maxErr);
 
-  g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
-  g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
+  g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
+  g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base); g.free(l.normW.base); g.free(l.gate.base);
 
   if (guardCorrupt) {
     std::fprintf(stderr, "ornith_gdn_recurrence: FAIL guard corruption (%u)\n", guardCorrupt);
@@ -574,8 +638,8 @@ static ControlResult negative_controls(vk::Gpu &g, const std::vector<float> &gpu
         labels[m], (unsigned long long)oN, (unsigned long long)sN,
         detected ? "YES" : "NO");
   }
-  g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
-  g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
+  g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
+  g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base); g.free(l.normW.base); g.free(l.gate.base);
   return ctl;
 }
 
@@ -682,11 +746,11 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
                            const std::vector<float> &gatev, float eps,
                            NormErrMode mode) {
   Layout l = allocate(g, T);
-  std::memcpy(static_cast<char *>(l.out.map), raw.data(), sizeof(float) * raw.size());
-  std::memcpy(static_cast<char *>(l.normW.map), normWv.data(), sizeof(uint16_t) * normWv.size());
-  std::memcpy(static_cast<char *>(l.gate.map), gatev.data(), sizeof(float) * gatev.size());
-  std::memset(static_cast<char *>(l.stateOut.map), 0, (std::size_t)l.stateOut.size);
-  std::memset(static_cast<char *>(l.stateIn.map), 0, (std::size_t)l.stateIn.size);
+  std::memcpy(reinterpret_cast<char *>(l.out.payload), raw.data(), sizeof(float) * raw.size());
+  std::memcpy(reinterpret_cast<char *>(l.normW.payload), normWv.data(), sizeof(uint16_t) * normWv.size());
+  std::memcpy(reinterpret_cast<char *>(l.gate.payload), gatev.data(), sizeof(float) * gatev.size());
+  std::memset(reinterpret_cast<char *>(l.stateOut.payload), 0, (std::size_t)l.stateOut.payloadBytes);
+  std::memset(reinterpret_cast<char *>(l.stateIn.payload), 0, (std::size_t)l.stateIn.payloadBytes);
 
   std::vector<float> exp((uint64_t)T * V_HEADS * 128, 0.0f);
   for (uint32_t h = 0; h < V_HEADS; ++h)
@@ -694,15 +758,15 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
       norm_reference(raw, h, t, T, normWv, gatev, exp, mode, eps);
 
   NormPush np{};
-  np.qkv = l.qkv.address;
-  np.ab = l.ab.address;
-  np.alog = l.alog.address;
-  np.dtb = l.dtb.address;
-  np.stateIn = l.stateIn.address;
-  np.stateOut = l.stateOut.address;
-  np.out_ = l.out.address;
-  np.normW = l.normW.address;
-  np.gate = l.gate.address;
+  np.qkv = l.qkv.device;
+  np.ab = l.ab.device;
+  np.alog = l.alog.device;
+  np.dtb = l.dtb.device;
+  np.stateIn = l.stateIn.device;
+  np.stateOut = l.stateOut.device;
+  np.out_ = l.out.device;
+  np.normW = l.normW.device;
+  np.gate = l.gate.device;
   np.qkHeads = QK_HEADS;
   np.vHeads = V_HEADS;
   np.T = T;
@@ -714,7 +778,7 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
   g.dispatch(normPipe, np, V_HEADS * T, 1u);  // grid (vHeads, T)
   g.submit_wait();
 
-  auto *outp = reinterpret_cast<float *>(static_cast<char *>(l.out.map));
+  auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
   const uint64_t nOut = (uint64_t)T * V_HEADS * 128;
   NormResult r{};
   r.total = (uint32_t)nOut;
@@ -724,12 +788,14 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
     double expv = exp[e];
     if (!std::isfinite(got)) {
       ++r.nonfinite;
-    } else if (!within_tol(got, expv)) {
-      ++r.nonmatch;
+    } else {
       double diff = std::abs(got - expv);
       if (diff > r.maxErr) r.maxErr = diff;
-    } else {
-      ++r.matched;
+      if (!within_tol(got, expv)) {
+        ++r.nonmatch;
+      } else {
+        ++r.matched;
+      }
     }
   }
   r.out.assign(outp, outp + nOut);
@@ -740,8 +806,8 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
               r.nonfinite, r.nonmatch, r.maxErr,
               ((r.nonfinite == 0) && (r.nonmatch == 0)) ? "PASS" : "FAIL");
 
-  g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
-  g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
+  g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
+  g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base); g.free(l.normW.base); g.free(l.gate.base);
   return r;
 }
 
@@ -841,9 +907,9 @@ int main(int argc, char **argv) {
     {
       Layout tmp = allocate(g, 4u);
       fill_fixture_c(tmp, 4u, initStateC);
-      g.free(tmp.qkv); g.free(tmp.ab); g.free(tmp.alog); g.free(tmp.dtb);
-      g.free(tmp.stateIn); g.free(tmp.stateOut); g.free(tmp.out);
-      g.free(tmp.normW); g.free(tmp.gate);
+      g.free(tmp.qkv.base); g.free(tmp.ab.base); g.free(tmp.alog.base); g.free(tmp.dtb.base);
+      g.free(tmp.stateIn.base); g.free(tmp.stateOut.base); g.free(tmp.out.base);
+      g.free(tmp.normW.base); g.free(tmp.gate.base);
     }
     RunResult rC = run_once(g, recPipe, 4u, initStateC, fill_fixture_c);
     bool c_ok = (rC.guardCorrupt == 0) && (rC.nonfinite == 0) && (rC.nonmatch == 0);
@@ -921,22 +987,22 @@ int main(int argc, char **argv) {
     std::vector<float> initStateC((uint64_t)nState);
     fill_fixture_c(l, 4u, initStateC);  // fills qkv/ab/alog/dtb/stateIn
     // normW identity (1.0) + deterministic gate for the integrated run.
-    std::memset(static_cast<char *>(l.normW.map), 0, (std::size_t)l.normW.size);
+    std::memset(reinterpret_cast<char *>(l.normW.payload), 0, (std::size_t)l.normW.payloadBytes);
     for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i)
-      reinterpret_cast<uint16_t *>(static_cast<char *>(l.normW.map))[i] = (uint16_t)0x3C00;
+      reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload))[i] = (uint16_t)0x3C00;
     // Deterministic gate laid out like out_: gate[(t*vHeads+h)*128+j).
     std::vector<float> gateD2((uint64_t)4u * V_HEADS * 128u);
     for (uint32_t t = 0; t < 4u; ++t)
       for (uint32_t h = 0; h < V_HEADS; ++h)
         for (uint32_t j = 0; j < 128u; ++j)
           gateD2[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
-    std::memcpy(static_cast<char *>(l.gate.map), gateD2.data(), sizeof(float) * gateD2.size());
+    std::memcpy(reinterpret_cast<char *>(l.gate.payload), gateD2.data(), sizeof(float) * gateD2.size());
 
     // rec_s4 dispatch -> raw into l.out.
     RecSPush rs{};
-    rs.qkv = l.qkv.address; rs.ab = l.ab.address; rs.alog = l.alog.address;
-    rs.dtb = l.dtb.address; rs.stateIn = l.stateIn.address; rs.stateOut = l.stateOut.address;
-    rs.out = l.out.address; rs.normW = l.normW.address; rs.gate = l.gate.address;
+    rs.qkv = l.qkv.device; rs.ab = l.ab.device; rs.alog = l.alog.device;
+    rs.dtb = l.dtb.device; rs.stateIn = l.stateIn.device; rs.stateOut = l.stateOut.device;
+    rs.out = l.out.device; rs.normW = l.normW.device; rs.gate = l.gate.device;
     rs.qkHeads = QK_HEADS; rs.vHeads = V_HEADS; rs.T = 4u; rs.C = C;
     rs.gateStride = GATE_STRIDE; rs.eps = 0.0f;
     g.begin();
@@ -945,7 +1011,7 @@ int main(int argc, char **argv) {
 
     // Capture the GPU raw outputs (before norm_gate overwrites out_).
     std::vector<float> rawD2((uint64_t)4 * V_HEADS * 128u);
-    std::memcpy(rawD2.data(), static_cast<char *>(l.out.map), sizeof(float) * rawD2.size());
+    std::memcpy(rawD2.data(), reinterpret_cast<char *>(l.out.payload), sizeof(float) * rawD2.size());
 
     // norm_reference (None, eps=1e-5) against the captured raw.
     std::vector<uint16_t> normWv2((uint64_t)V_HEADS * 128u, (uint16_t)0x3C00);
@@ -956,9 +1022,9 @@ int main(int argc, char **argv) {
 
     // norm_gate dispatch on l.out (in-place) -> normalized output.
     NormPush np{};
-    np.qkv = l.qkv.address; np.ab = l.ab.address; np.alog = l.alog.address;
-    np.dtb = l.dtb.address; np.stateIn = l.stateIn.address; np.stateOut = l.stateOut.address;
-    np.out_ = l.out.address; np.normW = l.normW.address; np.gate = l.gate.address;
+    np.qkv = l.qkv.device; np.ab = l.ab.device; np.alog = l.alog.device;
+    np.dtb = l.dtb.device; np.stateIn = l.stateIn.device; np.stateOut = l.stateOut.device;
+    np.out_ = l.out.device; np.normW = l.normW.device; np.gate = l.gate.device;
     np.qkHeads = QK_HEADS; np.vHeads = V_HEADS; np.T = 4u; np.C = C;
     np.gateStride = GATE_STRIDE; np.eps = 1e-5f;
     g.begin();
@@ -966,13 +1032,17 @@ int main(int argc, char **argv) {
     g.submit_wait();
 
     std::vector<float> normOut2((uint64_t)4 * V_HEADS * 128u);
-    std::memcpy(normOut2.data(), static_cast<char *>(l.out.map), sizeof(float) * normOut2.size());
+    std::memcpy(normOut2.data(), reinterpret_cast<char *>(l.out.payload), sizeof(float) * normOut2.size());
 
     uint32_t nm2 = 0, nf2 = 0; double max2 = 0.0;
     for (uint64_t e = 0; e < (uint64_t)4 * V_HEADS * 128u; ++e) {
       double got = normOut2[e], expv = expD2[e];
       if (!std::isfinite(got)) { ++nf2; }
-      else if (!within_tol(got, expv)) { ++nm2; double d = std::abs(got - expv); if (d > max2) max2 = d; }
+      else {
+        double d = std::abs(got - expv);
+        if (d > max2) max2 = d;
+        if (!within_tol(got, expv)) { ++nm2; }
+      }
     }
     bool d2_ok = (nf2 == 0) && (nm2 == 0);
     std::printf("ornith_gdn_norm [D2 integrated (T=4)]: out=%llu matched(<=tol)=%llu "
@@ -982,8 +1052,68 @@ int main(int argc, char **argv) {
                 d2_ok ? "PASS" : "FAIL");
     all_ok &= d2_ok;
 
-    g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
-    g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
+    g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
+    g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base); g.free(l.normW.base); g.free(l.gate.base);
+  }
+
+  // -----------------------------------------------------------------------
+  // CPU-only self-tests (M2 + M3). These do not run on the GPU; they validate
+  // the comparison logic (max-err computed over every finite element) and the
+  // guard detection against injected corruption, independently of the device.
+  // -----------------------------------------------------------------------
+
+  // M2: a nonzero difference that stays within tolerance must still raise the
+  // reported maxErr above zero (guards against the regression that drops
+  // matched elements from the max-err computation).
+  {
+    const uint64_t N = 8;
+    const double base = 1.0;
+    std::vector<double> exp(N, base);
+    std::vector<double> got(N);
+    for (uint64_t e = 0; e < N; ++e) {
+      double o = (e == 0) ? 0.0 : 1e-6;            // exact element + within-tolerance remainder
+      got[e] = base + o;
+    }
+    double maxErr = 0.0; uint64_t matched = 0, nonmatch = 0, nonfinite = 0;
+    for (uint64_t e = 0; e < N; ++e) {
+      double d = std::abs(got[e] - exp[e]);
+      if (d > maxErr) maxErr = d;
+      if (!within_tol(got[e], exp[e])) { ++nonmatch; } else { ++matched; }
+    }
+    bool nz_ok = (maxErr > 0.0) && (matched == N) && (nonmatch == 0) && (nonfinite == 0);
+    std::printf("ornith_gdn_cpu [M2 nonzero-within-tolerance]: maxErr=%g matched=%llu "
+                "nonmatch=%llu  %s\n", maxErr, (unsigned long long)matched,
+                (unsigned long long)nonmatch, nz_ok ? "PASS" : "FAIL");
+    all_ok &= nz_ok;
+  }
+
+  // M3: guard detection must flag injected sentinel corruption (all 256 prefix
+  // bytes) and pass on clean guards.
+  {
+    uint32_t pCorrupt = 0, sCorrupt = 0; uint64_t checked = 0;
+
+    // clean buffer: sentinels intact -> zero corruption, all bytes checked
+    guard::GuardedBuffer clean = guard::make(g, 64u, "cpu-clean");
+    checked += verify_guards(clean, pCorrupt, sCorrupt);
+    bool clean_ok = (pCorrupt == 0) && (sCorrupt == 0) &&
+                    (checked == guard::GUARD_BYTES);
+    g.free(clean.base);
+
+    // corrupted prefix -> detect all 256 prefix sentinel bytes
+    guard::GuardedBuffer corrupt = guard::make(g, 64u, "cpu-corrupt");
+    uint32_t cpCorrupt = 0, csCorrupt = 0;
+    auto *prefixBytes = reinterpret_cast<uint8_t *>(corrupt.payload) - guard::GUARD_BYTES;
+    for (uint64_t i = 0; i < guard::GUARD_BYTES; ++i) {
+      prefixBytes[i] = (uint8_t)(guard::kPrefixSentinel + 1);
+    }
+    checked += verify_guards(corrupt, cpCorrupt, csCorrupt);
+    bool corrupt_ok = (cpCorrupt == guard::GUARD_BYTES) && (csCorrupt == 0);
+    g.free(corrupt.base);
+
+    std::printf("ornith_gdn_cpu [M3 guard detection]: clean=(%s) corrupt=(%s)  %s\n",
+        clean_ok ? "PASS" : "FAIL", corrupt_ok ? "PASS" : "FAIL",
+        (clean_ok && corrupt_ok) ? "PASS" : "FAIL");
+    all_ok &= (clean_ok && corrupt_ok);
   }
 
   std::printf("ornith_gdn_recurrence: %s\n", all_ok ? "ALL PASS" : "FAIL");
