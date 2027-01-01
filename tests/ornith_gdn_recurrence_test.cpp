@@ -580,9 +580,176 @@ static ControlResult negative_controls(vk::Gpu &g, const std::vector<float> &gpu
 }
 
 // ---------------------------------------------------------------------------
-// main: enumerate the 780M, build the rec pipeline, run the test. The successful
-// test is run in two independent OS processes (invoked separately); this single
-// binary runs one process.
+// D1 (norm_gate standalone) + D2 (norm_gate integrated with rec_s4).
+//
+// gdn_norm_gate.comp: RMSNorm + SiLU gate of the raw outputs, in place. One
+// 32-lane subgroup per (head, token); the 32 lanes own 4 elements each (32*4 =
+// 128), subgroupAdd reduces the 4-element dot to the full 128-element sum of
+// squares. For column (h,t):
+//   ss  = sum_j raw[h,t,j]^2                      (subgroupAdd over 128 elems)
+//   inv = inversesqrt(ss/128 + eps)               (RMSNorm inverse)
+//   w4  = decode(normW BF16 -> 4 FP32 per lane)   (per-head weight, 128 elems)
+//   sgv = silu(gate[j]) = gate/(1+exp(-gate))     (QWEN4=0)
+//   out_[h,t,j] = raw[rms] * inv * w4[j] * sgv[j]
+//
+// D1 (standalone): synthetic raw values in out_; verify the kernel produces
+// norm(raw) = raw/rms * normW * silu(gate) on an independent double-precision
+// CPU reference consuming the SAME FP32 words. eps = 1e-5 (RMSNorm eps).
+//
+// D2 (integrated): run rec_s4 to obtain the GPU raw outputs, then run norm_gate
+// on that same raw; the combined output must equal norm(raw). Exercises the
+// two-kernel composition on the physical 780M.
+//
+// Acceptance: abs(got - expected) <= 2e-5 + 2e-4*abs(expected); zero non-finite;
+// zero out-of-tolerance. D1/D2 each run in two independent OS processes.
+// ---------------------------------------------------------------------------
+// NormPush ABI — must match src/shaders/gdn_norm_gate.comp push layout exactly.
+// 96 bytes; the shader declares qkv/ab/alog/dtb/stateIn/stateOut/out_/normW/gate
+// (only out_, normW, gate, and the tail uints/eps are read), then the 5 uints and
+// eps. Declared in the same order as the shader so scalar-layout offsets agree.
+struct NormPush {
+  uint64_t qkv, ab, alog, dtb, stateIn, stateOut, out_, normW, gate;  // 9 * 8 = 72
+  uint32_t qkHeads, vHeads, T, C, gateStride;                            // 5 * 4 = 20
+  float eps;                                                         // 4
+};
+static_assert(sizeof(NormPush) == 96, "NormPush ABI must be 96 bytes");
+
+enum class NormErrMode : uint8_t { None, GateSigmoid, NormWIdentity, NoRMS, CrossHead };
+static const char *normErrLabel[] = {
+    "correct norm+gate", "sigmoid gate (should be SiLU)", "identity normW",
+    "omitted RMS norm", "cross-head rms grouping"};
+
+struct NormResult {
+  uint32_t total, matched, nonfinite, nonmatch;
+  double maxErr;
+  std::vector<float> out;
+};
+
+// BF16 decode: a uint16 word is the high half of an FP32 word.
+static float bf16_to_f(uint16_t w) {
+  uint32_t bits = (uint32_t)(w & 0xFFFFu) << 16;
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+// Independent CPU reference for the norm gate. Per (h,t): rms =
+// sqrt(sum(raw^2)/128 + eps); expected = raw/rms * normW * silu(gate). normWv
+// is packed BF16 (matches the shader's V2U load); gatev is laid out like out_
+// (gate[(t*vHeads+h)*128+j]) so gatev[col+j] matches the shader's gate read.
+// Each ErrMode injects exactly one deviation so the correct GPU output is
+// observed to fall outside tolerance.
+static void norm_reference(const std::vector<float> &raw, uint32_t h, uint32_t t,
+                           uint32_t T, const std::vector<uint16_t> &normWv,
+                           const std::vector<float> &gatev, std::vector<float> &exp,
+                           NormErrMode mode, float eps) {
+  const uint64_t col = (uint64_t(t) * V_HEADS + h) * 128u;
+  double rms = 0.0;
+  if (mode != NormErrMode::CrossHead) {
+    for (uint32_t j = 0; j < 128u; ++j) {
+      double r = raw[col + j];
+      rms += r * r;
+    }
+    rms = std::sqrt(rms / 128.0 + eps);
+  } else {
+    // Cross-head: reference uses the rms of the neighbor head (h+1)%vHeads at
+    // the same token — a grouping that crosses the head boundary.
+    uint32_t hn = (h + 1u) % V_HEADS;
+    uint64_t crc = (uint64_t(t) * V_HEADS + hn) * 128u;
+    for (uint32_t j = 0; j < 128u; ++j) {
+      double r = raw[crc + j];
+      rms += r * r;
+    }
+    rms = std::sqrt(rms / 128.0 + eps);
+  }
+  for (uint32_t j = 0; j < 128u; ++j) {
+    double r = raw[col + j];
+    double nw = (mode == NormErrMode::NormWIdentity) ? 1.0 : bf16_to_f(normWv[j]);
+    double g = gatev[col + j];
+    double sg = (mode == NormErrMode::GateSigmoid)
+        ? (1.0 / (1.0 + std::exp(-g)))
+        : (g / (1.0 + std::exp(-g)));
+    double e = (mode == NormErrMode::NoRMS) ? (r * nw * sg) : (r / rms * nw * sg);
+    exp[col + j] = (float)e;
+  }
+}
+
+// Dispatch norm_gate on out_ (in-place). raw, normWv (1.0 packed BF16), gatev,
+// eps supplied by the caller. Grid (vHeads, T); specialization {0u}.
+static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
+                           const std::vector<float> &raw,
+                           const std::vector<uint16_t> &normWv,
+                           const std::vector<float> &gatev, float eps,
+                           NormErrMode mode) {
+  Layout l = allocate(g, T);
+  std::memcpy(static_cast<char *>(l.out.map), raw.data(), sizeof(float) * raw.size());
+  std::memcpy(static_cast<char *>(l.normW.map), normWv.data(), sizeof(uint16_t) * normWv.size());
+  std::memcpy(static_cast<char *>(l.gate.map), gatev.data(), sizeof(float) * gatev.size());
+  std::memset(static_cast<char *>(l.stateOut.map), 0, (std::size_t)l.stateOut.size);
+  std::memset(static_cast<char *>(l.stateIn.map), 0, (std::size_t)l.stateIn.size);
+
+  std::vector<float> exp((uint64_t)T * V_HEADS * 128, 0.0f);
+  for (uint32_t h = 0; h < V_HEADS; ++h)
+    for (uint32_t t = 0; t < T; ++t)
+      norm_reference(raw, h, t, T, normWv, gatev, exp, mode, eps);
+
+  NormPush np{};
+  np.qkv = l.qkv.address;
+  np.ab = l.ab.address;
+  np.alog = l.alog.address;
+  np.dtb = l.dtb.address;
+  np.stateIn = l.stateIn.address;
+  np.stateOut = l.stateOut.address;
+  np.out_ = l.out.address;
+  np.normW = l.normW.address;
+  np.gate = l.gate.address;
+  np.qkHeads = QK_HEADS;
+  np.vHeads = V_HEADS;
+  np.T = T;
+  np.C = C;
+  np.gateStride = GATE_STRIDE;
+  np.eps = eps;
+
+  g.begin();
+  g.dispatch(normPipe, np, V_HEADS * T, 1u);  // grid (vHeads, T)
+  g.submit_wait();
+
+  auto *outp = reinterpret_cast<float *>(static_cast<char *>(l.out.map));
+  const uint64_t nOut = (uint64_t)T * V_HEADS * 128;
+  NormResult r{};
+  r.total = (uint32_t)nOut;
+  r.matched = 0; r.nonfinite = 0; r.nonmatch = 0; r.maxErr = 0.0;
+  for (uint64_t e = 0; e < nOut; ++e) {
+    double got = outp[e];
+    double expv = exp[e];
+    if (!std::isfinite(got)) {
+      ++r.nonfinite;
+    } else if (!within_tol(got, expv)) {
+      ++r.nonmatch;
+      double diff = std::abs(got - expv);
+      if (diff > r.maxErr) r.maxErr = diff;
+    } else {
+      ++r.matched;
+    }
+  }
+  r.out.assign(outp, outp + nOut);
+
+  std::printf("ornith_gdn_norm [%s]: out=%llu matched(<=tol)=%u nonfinite=%u "
+              "nonmatch=%u maxErr=%g  %s\n",
+              normErrLabel[(int)mode], (unsigned long long)nOut, r.matched,
+              r.nonfinite, r.nonmatch, r.maxErr,
+              ((r.nonfinite == 0) && (r.nonmatch == 0)) ? "PASS" : "FAIL");
+
+  g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
+  g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// main (continued): build the norm pipeline, then run D1 (standalone) and D2
+// (integrated) alongside the recurrence fixtures. The successful test is run in
+// two independent OS processes (invoked separately); this single binary runs one
+// process.
 // ---------------------------------------------------------------------------
 int main(int argc, char **argv) {
   const std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
@@ -618,6 +785,15 @@ int main(int argc, char **argv) {
   const auto recPipe = g.pipeline(spvDir / "gdn_rec_s4.spv", sizeof(RecSPush), spec);
   if (recPipe.pipeline == VK_NULL_HANDLE) {
     std::fprintf(stderr, "ornith_gdn_recurrence: ERROR: pipeline creation failed\n");
+    return 2;
+  }
+
+  // norm pipeline {0u} (QWEN4=0); pushBytes = sizeof(NormPush) = 96. Grid
+  // (vHeads, T); grid = vHeads * T dispatched workgroups.
+  const std::vector<uint32_t> normSpec{0u};
+  const auto normPipe = g.pipeline(spvDir / "gdn_norm_gate.spv", sizeof(NormPush), normSpec);
+  if (normPipe.pipeline == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "ornith_gdn_norm: ERROR: norm pipeline creation failed\n");
     return 2;
   }
 
@@ -687,6 +863,127 @@ int main(int argc, char **argv) {
       (unsigned long long)ctl.outNonmatch, (unsigned long long)ctl.stateNonmatch,
       ctl.allDetected ? "ALL DETECTED" : "MISSING DETECTION");
     all_ok &= ctl.allDetected;
+  }
+
+  // ===========================================================================
+  // D1 (norm_gate standalone) + D2 (norm_gate integrated with rec_s4).
+  // ===========================================================================
+
+  // D1: synthetic raw, non-identity normW, deterministic gate, eps = 1e-5.
+  std::vector<float> rawD1((uint64_t)V_HEADS * 128u * 4u);
+  std::mt19937 rngRaw(0xABCDEF01u);
+  for (uint32_t h = 0; h < V_HEADS; ++h)
+    for (uint32_t t = 0; t < 4u; ++t)
+      for (uint32_t j = 0; j < 128u; ++j) {
+        uint32_t v = rngRaw();
+        int32_t i = (int32_t)(v << 8);
+        rawD1[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.5f * (float)i / 2147483648.0f;
+      }
+  // Non-identity normW: 1.0 (0x3C00) even BF16 idx, 0.5 (0x3F00) odd.
+  std::vector<uint16_t> normWv((uint64_t)V_HEADS * 128u);
+  for (uint64_t j = 0; j < (uint64_t)V_HEADS * 128u; ++j)
+    normWv[j] = ((j & 1u) == 0u) ? (uint16_t)0x3C00 : (uint16_t)0x3F00;
+  // Deterministic gate laid out like out_: gate[(t*vHeads+h)*128+j).
+  std::vector<float> gateD1((uint64_t)4u * V_HEADS * 128u);
+  for (uint32_t h = 0; h < V_HEADS; ++h)
+    for (uint32_t t = 0; t < 4u; ++t)
+      for (uint32_t j = 0; j < 128u; ++j)
+        gateD1[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.4f * (float)std::sin(0.11 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
+
+  NormResult rD1 = run_norm(g, normPipe, 4u, rawD1, normWv, gateD1, 1e-5f, NormErrMode::None);
+  bool d1_ok = (rD1.nonfinite == 0) && (rD1.nonmatch == 0);
+  all_ok &= d1_ok;
+
+  std::printf("ornith_gdn_norm [D1 negative controls]:\n");
+  NormErrMode d1ctl[] = {NormErrMode::GateSigmoid, NormErrMode::NormWIdentity,
+                         NormErrMode::NoRMS, NormErrMode::CrossHead};
+  bool d1detected = true;
+  for (int m = 0; m < 4; ++m) {
+    std::vector<float> wref((uint64_t)V_HEADS * 128u * 4u, 0.0f);
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t t = 0; t < 4u; ++t)
+        norm_reference(rawD1, h, t, 4u, normWv, gateD1, wref, d1ctl[m], 1e-5f);
+    uint32_t nm = 0;
+    for (uint64_t e = 0; e < (uint64_t)V_HEADS * 128u * 4u; ++e)
+      if (!within_tol(double(rD1.out[e]), wref[e])) ++nm;
+    bool detected = (nm > 0);
+    d1detected &= detected;
+    std::printf("  [%s]: nonmatch=%llu detected=%s\n", normErrLabel[(int)d1ctl[m]],
+                (unsigned long long)nm, detected ? "YES" : "NO");
+  }
+  all_ok &= d1detected;
+
+  // D2 (integrated): reuse Fixture C inputs; run rec_s4 to obtain the GPU raw
+  // outputs, then run norm_gate on that same raw; the combined output must equal
+  // norm(raw). Reuses the verified rec pipeline + norm pipeline.
+  {
+    Layout l = allocate(g, 4u);
+    std::vector<float> initStateC((uint64_t)nState);
+    fill_fixture_c(l, 4u, initStateC);  // fills qkv/ab/alog/dtb/stateIn
+    // normW identity (1.0) + deterministic gate for the integrated run.
+    std::memset(static_cast<char *>(l.normW.map), 0, (std::size_t)l.normW.size);
+    for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i)
+      reinterpret_cast<uint16_t *>(static_cast<char *>(l.normW.map))[i] = (uint16_t)0x3C00;
+    // Deterministic gate laid out like out_: gate[(t*vHeads+h)*128+j).
+    std::vector<float> gateD2((uint64_t)4u * V_HEADS * 128u);
+    for (uint32_t t = 0; t < 4u; ++t)
+      for (uint32_t h = 0; h < V_HEADS; ++h)
+        for (uint32_t j = 0; j < 128u; ++j)
+          gateD2[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
+    std::memcpy(static_cast<char *>(l.gate.map), gateD2.data(), sizeof(float) * gateD2.size());
+
+    // rec_s4 dispatch -> raw into l.out.
+    RecSPush rs{};
+    rs.qkv = l.qkv.address; rs.ab = l.ab.address; rs.alog = l.alog.address;
+    rs.dtb = l.dtb.address; rs.stateIn = l.stateIn.address; rs.stateOut = l.stateOut.address;
+    rs.out = l.out.address; rs.normW = l.normW.address; rs.gate = l.gate.address;
+    rs.qkHeads = QK_HEADS; rs.vHeads = V_HEADS; rs.T = 4u; rs.C = C;
+    rs.gateStride = GATE_STRIDE; rs.eps = 0.0f;
+    g.begin();
+    g.dispatch(recPipe, rs, GDN_SPL_DISPATCH, 1u);
+    g.submit_wait();
+
+    // Capture the GPU raw outputs (before norm_gate overwrites out_).
+    std::vector<float> rawD2((uint64_t)4 * V_HEADS * 128u);
+    std::memcpy(rawD2.data(), static_cast<char *>(l.out.map), sizeof(float) * rawD2.size());
+
+    // norm_reference (None, eps=1e-5) against the captured raw.
+    std::vector<uint16_t> normWv2((uint64_t)V_HEADS * 128u, (uint16_t)0x3C00);
+    std::vector<float> expD2((uint64_t)4 * V_HEADS * 128u, 0.0f);
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t t = 0; t < 4u; ++t)
+        norm_reference(rawD2, h, t, 4u, normWv2, gateD2, expD2, NormErrMode::None, 1e-5f);
+
+    // norm_gate dispatch on l.out (in-place) -> normalized output.
+    NormPush np{};
+    np.qkv = l.qkv.address; np.ab = l.ab.address; np.alog = l.alog.address;
+    np.dtb = l.dtb.address; np.stateIn = l.stateIn.address; np.stateOut = l.stateOut.address;
+    np.out_ = l.out.address; np.normW = l.normW.address; np.gate = l.gate.address;
+    np.qkHeads = QK_HEADS; np.vHeads = V_HEADS; np.T = 4u; np.C = C;
+    np.gateStride = GATE_STRIDE; np.eps = 1e-5f;
+    g.begin();
+    g.dispatch(normPipe, np, V_HEADS * 4u, 1u);
+    g.submit_wait();
+
+    std::vector<float> normOut2((uint64_t)4 * V_HEADS * 128u);
+    std::memcpy(normOut2.data(), static_cast<char *>(l.out.map), sizeof(float) * normOut2.size());
+
+    uint32_t nm2 = 0, nf2 = 0; double max2 = 0.0;
+    for (uint64_t e = 0; e < (uint64_t)4 * V_HEADS * 128u; ++e) {
+      double got = normOut2[e], expv = expD2[e];
+      if (!std::isfinite(got)) { ++nf2; }
+      else if (!within_tol(got, expv)) { ++nm2; double d = std::abs(got - expv); if (d > max2) max2 = d; }
+    }
+    bool d2_ok = (nf2 == 0) && (nm2 == 0);
+    std::printf("ornith_gdn_norm [D2 integrated (T=4)]: out=%llu matched(<=tol)=%llu "
+                "nonfinite=%u nonmatch=%u maxErr=%g  %s\n",
+                (unsigned long long)(uint64_t)4 * V_HEADS * 128,
+                (unsigned long long)((uint64_t)4 * V_HEADS * 128 - nm2 - nf2), nf2, nm2, max2,
+                d2_ok ? "PASS" : "FAIL");
+    all_ok &= d2_ok;
+
+    g.free(l.qkv); g.free(l.ab); g.free(l.alog); g.free(l.dtb);
+    g.free(l.stateIn); g.free(l.stateOut); g.free(l.out); g.free(l.normW); g.free(l.gate);
   }
 
   std::printf("ornith_gdn_recurrence: %s\n", all_ok ? "ALL PASS" : "FAIL");
