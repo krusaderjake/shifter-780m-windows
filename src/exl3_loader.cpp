@@ -2130,8 +2130,12 @@ void Checkpoint::config_from_qwen35moe(uint32_t vocab) {
   Config &k = config_;
   k.modelType = "qwen35_moe_text";
   // Layers: block_count minus the MTP prediction layers (nextn).
+  // Validate before subtraction: block_count positive, nextn < block_count.
+  const uint32_t block_count = u("block_count");
   const uint32_t nextn = ggufKv_.count("qwen35moe.nextn_predict_layers") ? u("nextn_predict_layers") : 0u;
-  k.layers = u("block_count") - nextn;
+  if (block_count == 0) throw Error("qwen35moe.block_count must be positive");
+  if (nextn >= block_count) throw Error("qwen35moe.nextn_predict_layers must be < block_count");
+  k.layers = block_count - nextn;
   k.hidden = u("embedding_length");
   k.heads = u("attention.head_count");
   k.kvHeads = u("attention.head_count_kv");
@@ -2156,10 +2160,9 @@ void Checkpoint::config_from_qwen35moe(uint32_t vocab) {
   k.fullAttention.clear();
   const uint32_t interval = ggufKv_.count("qwen35moe.full_attention_interval")
                                 ? u("full_attention_interval") : 0u;
-  if (interval > 0) {
-    const uint32_t last = interval - 1;
-    for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(L % interval == last);
-  }
+  if (interval == 0) throw Error("qwen35moe.full_attention_interval must be positive");
+  const uint32_t last = interval - 1;
+  for (uint32_t L = 0; L < k.layers; ++L) k.fullAttention.push_back(L % interval == last);
   k.vocab = vocab;
   std::fprintf(stderr,
                "gguf: config from the GGUF (qwen35moe): %u layers (%zu full attn) hidden %u, "

@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """Synthetic metadata-only GGUF packer for the Ornith (qwen35moe) config path.
 
-Phase 3B.4B. Emits GGUF files that carry *metadata only* (the KV section) and
-no tensor values / no shards. Metadata-only by construction: the C++ reader
-Checkpoint::load_gguf_kv() walks the KV section and config_from_gguf() builds
-the native Config; neither reads tensor data nor materializes a shard.
+Phase 3B.4E.2A.1. Emits metadata-only GGUFs (KV section only; no tensor values /
+no shards). The C++ reader Checkpoint::load_gguf_kv() walks the KV section and
+config_from_gguf() builds the native Config; neither reads tensor data nor
+materializes a shard.
 
-Writes four files:
-  OUT_dummy.gguf   a valid Shifter GGUF (schema/profile/model_map, NO
-                   general.architecture) so Checkpoint(path) constructs a
-                   Checkpoint via the parse_header path and does NOT auto-load
-                   a whole model. Used only to own the Checkpoint instance.
-  OUT_meta.gguf    the qwen35moe.* metadata fixture (general.architecture set,
-                   all qwen35moe.* keys, zero tensors). Read by load_gguf_kv.
-  OUT_bad.gguf     general.architecture = "not_supported" -> config_from_gguf
-                   must reject it.
+Writes seven files:
+   OUT_dummy.gguf    a valid Shifter GGUF (schema/profile/model_map, NO
+                     general.architecture) so Checkpoint(path) constructs via the
+                     parse_header path and does NOT auto-load a whole model.
+   OUT_meta.gguf     the valid qwen35moe.* metadata fixture (block_count=41,
+                     nextn=1, interval=4) -> 40 primary layers, 10 full-attention.
+   OUT_bad.gguf      general.architecture = "not_supported" -> rejected by
+                     config_from_gguf.
+   OUT_reject_interval.gguf   block_count=41, nextn=1, interval=0 -> must throw
+                              (invalid interval, isolated).
+   OUT_reject_nextn.gguf      block_count=41, nextn=42, interval=4 -> must throw
+                              (nextn >= block_count, isolated).
+   OUT_reject_boundary.gguf   block_count=41, nextn=41, interval=4 -> must throw
+                              (nextn == block_count boundary, isolated).
+   OUT_reject_block0.gguf     block_count=0, nextn=0, interval=4 -> must throw
+                              (invalid block count, isolated).
 
 Binary GGUF (v3) layout this writer emits:
    "GGUF" (4s) | version u32 | n_tensors u64 | n_kv u64 | KV entries | tensor
@@ -115,23 +122,22 @@ def write_dummy(path):
           file=sys.stderr)
 
 
-def write_meta(path):
-    """qwen35moe.* metadata-only fixture matching the ACTUAL Ornith tensor keys.
+def build_meta_entries(block_count=41, nextn=1, interval=4):
+    """qwen35moe.* metadata-only entries.
 
-    Reads the real keys (not the qwen4exp-style aliases): block_count,
-    embedding_length, attention.{head_count,head_count_kv,key_length},
-    expert_count, expert_used_count, expert_{feed_forward,shared_feed_forward}_length,
-    attention.layer_norm_rms_epsilon, rope.{dimension_count,freq_base}, ssm.*,
-    and full_attention_interval (the full/linear schedule). No tensors.
+    Isolate exactly the three validated fields: block_count, nextn,
+    full_attention_interval. The remaining keys are the actual Ornith tensor
+    keys (zero tensors). Use these to vary one invalid field at a time.
     """
-    f = open(path, "wb")
-    entries = []       # (key, kind, value)
+    entries = []
+
     def kv(key, kind, value):
         entries.append((key, kind, value))
+
     kv("general.architecture", STR, "qwen35moe")
     kv("general.alignment", U32, 32)
-    kv("qwen35moe.block_count", U32, 41)
-    kv("qwen35moe.nextn_predict_layers", U32, 1)
+    kv("qwen35moe.block_count", U32, block_count)
+    kv("qwen35moe.nextn_predict_layers", U32, nextn)
     kv("qwen35moe.embedding_length", U32, 2048)
     kv("qwen35moe.attention.head_count", U32, 16)
     kv("qwen35moe.attention.head_count_kv", U32, 2)
@@ -148,13 +154,20 @@ def write_meta(path):
     kv("qwen35moe.ssm.state_size", U32, 128)
     kv("qwen35moe.ssm.inner_size", U32, 4096)
     kv("qwen35moe.ssm.conv_kernel", U32, 4)
-    kv("qwen35moe.full_attention_interval", U32, 4)
+    kv("qwen35moe.full_attention_interval", U32, interval)
+    return entries
+
+
+def write_meta(path, block_count=41, nextn=1, interval=4):
+    """Valid qwen35moe.* metadata fixture (40 primary, 10 full-attention, 30 GDN)."""
+    f = open(path, "wb")
+    entries = build_meta_entries(block_count, nextn, interval)
     put_header(f, 0, len(entries))
     for key, kind, value in entries:
         put_kv(f, key, kind, value)
     f.close()
-    print("wrote %s: qwen35moe.* metadata fixture (actual tensor keys), general.architecture set, zero tensors" % path,
-          file=sys.stderr)
+    print("wrote %s: qwen35moe.* metadata fixture (block_count=%d nextn=%d interval=%d)"
+          % (path, block_count, nextn, interval), file=sys.stderr)
 
 
 def write_bad(path):
@@ -166,56 +179,31 @@ def write_bad(path):
     print("wrote %s: bad-arch GGUF (rejected by config_from_gguf)" % path, file=sys.stderr)
 
 
-def write_meta_reject(path):
-    """Degenerate qwen35moe.* fixture for parser-guard regression coverage.
-
-      * full_attention_interval = 0  -> parser interval guard (interval > 0) leaves
-        fullAttention empty (no invented default schedule).
-      * nextn_predict_layers = 42 > block_count = 41 -> unsigned underflow of
-        k.layers (= 41 - 42). Documents the safe degenerate output, not a crash.
-    """
+def write_reject(path, block_count, nextn, interval, label):
+    """Invalid qwen35moe.* fixture isolating ONE invalid field; config must throw."""
     f = open(path, "wb")
-    entries = []
-    def kv(key, kind, value):
-        entries.append((key, kind, value))
-    kv("general.architecture", STR, "qwen35moe")
-    kv("general.alignment", U32, 32)
-    kv("qwen35moe.block_count", U32, 41)
-    kv("qwen35moe.nextn_predict_layers", U32, 42)
-    kv("qwen35moe.embedding_length", U32, 2048)
-    kv("qwen35moe.attention.head_count", U32, 16)
-    kv("qwen35moe.attention.head_count_kv", U32, 2)
-    kv("qwen35moe.attention.key_length", U32, 256)
-    kv("qwen35moe.expert_count", U32, 256)
-    kv("qwen35moe.expert_used_count", U32, 8)
-    kv("qwen35moe.expert_feed_forward_length", U32, 512)
-    kv("qwen35moe.expert_shared_feed_forward_length", U32, 512)
-    kv("qwen35moe.attention.layer_norm_rms_epsilon", F32, 1e-5)
-    kv("qwen35moe.rope.dimension_count", U32, 64)
-    kv("qwen35moe.rope.freq_base", F64, 1e7)
-    kv("qwen35moe.ssm.group_count", U32, 16)
-    kv("qwen35moe.ssm.time_step_rank", U32, 32)
-    kv("qwen35moe.ssm.state_size", U32, 128)
-    kv("qwen35moe.ssm.inner_size", U32, 4096)
-    kv("qwen35moe.ssm.conv_kernel", U32, 4)
-    kv("qwen35moe.full_attention_interval", U32, 0)
+    entries = build_meta_entries(block_count, nextn, interval)
     put_header(f, 0, len(entries))
     for key, kind, value in entries:
         put_kv(f, key, kind, value)
     f.close()
-    print("wrote %s: degenerate qwen35moe.* fixture (interval 0, nextn > block_count)"
-          % path, file=sys.stderr)
+    print("wrote %s: reject fixture isolating %s (block_count=%d nextn=%d interval=%d)"
+          % (path, label, block_count, nextn, interval), file=sys.stderr)
 
 
 def main():
-    if len(sys.argv) != 5:
+    if len(sys.argv) != 8:
         print("usage: pack_qwen35moe_meta.py OUT_dummy.gguf OUT_meta.gguf "
-              "OUT_bad.gguf OUT_reject.gguf", file=sys.stderr)
+              "OUT_bad.gguf OUT_reject_interval.gguf OUT_reject_nextn.gguf "
+              "OUT_reject_boundary.gguf OUT_reject_block0.gguf", file=sys.stderr)
         return 2
     write_dummy(sys.argv[1])
-    write_meta(sys.argv[2])
+    write_meta(sys.argv[2], 41, 1, 4)
     write_bad(sys.argv[3])
-    write_meta_reject(sys.argv[4])
+    write_reject(sys.argv[4], 41, 1, 0, "interval=0")
+    write_reject(sys.argv[5], 41, 42, 4, "nextn>=block_count")
+    write_reject(sys.argv[6], 41, 41, 4, "nextn==block_count boundary")
+    write_reject(sys.argv[7], 0, 0, 4, "block_count==0")
     return 0
 
 

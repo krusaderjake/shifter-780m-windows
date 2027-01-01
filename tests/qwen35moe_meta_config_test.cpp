@@ -1,16 +1,22 @@
 // Native metadata-only config test for the Ornith (qwen35moe) architecture.
 //
-// Phase 3B.4B. Verifies the metadata-only config entry point
+// Phase 3B.4E.2A.1. Verifies the metadata-only config entry point
 // Checkpoint::load_gguf_kv() + config_from_gguf() builds the native Config from a
 // synthetic qwen35moe.* GGUF metadata fixture WITHOUT any model weights, GPU,
 // model construction, tokenizer, or weight/tensor-value reads.
 //
-//   * Case 1: construct a Checkpoint from a dummy Shifter GGUF (schema/profile/
-//     model_map, NO general.architecture -> constructor takes the parse_header path
-//     and does NOT auto-load a model), then load_gguf_kv(meta) +
-//     config_from_gguf(248320) and assert every native Config field.
-//   * Case 2: the same construction + a bad-arch fixture -> config_from_gguf must
-//     reject the unsupported architecture (nonzero exit / throw).
+//   * Case 1 (valid): block_count=41, nextn=1, interval=4 -> 40 primary, 10
+//     full-attention, 30 GDN. All native Config fields asserted.
+//   * Case 2: unsupported architecture -> config_from_gguf rejects it.
+//   * Case 3 (invalid interval, isolated): interval=0 -> must throw.
+//   * Case 4 (invalid nextn, isolated): nextn=42 >= block_count=41 -> must throw.
+//   * Case 5 (invalid boundary, isolated): nextn=41 == block_count=41 -> must throw.
+//   * Case 6 (invalid block_count, isolated): block_count=0 -> must throw.
+//
+// Each invalid case is tested independently (one invalid field per fixture) and
+// asserts the parser threw. A check asserting k.layers != 40 or k.layers ==
+// 0xFFFFFFFF would NOT be an acceptable rejection test -- the assertion is the
+// exception, not a degenerate Config value.
 //
 // Success exit 0 (all checks pass); nonzero (any check fails); 2 if a fixture is
 // missing (cannot run the metadata test).
@@ -43,6 +49,22 @@ void expect(const std::string &label, T got, T want) {
   check(label, ok, std::to_string(got) + (ok ? "" : ("  (want " + std::to_string(want) + ")")));
 }
 
+// Assert that config_from_gguf() throws on a fixture isolating ONE invalid field.
+// The assertion is the exception, not a degenerate Config value.
+static void assert_throws(const path &dummy, const path &fx, const std::string &label) {
+  Checkpoint ck(dummy);
+  ck.load_gguf_kv(fx);
+  bool threw = false;
+  std::string err;
+  try {
+    ck.config_from_gguf(248320);
+  } catch (const std::exception &e) {
+    threw = true;
+    err = e.what();
+  }
+  check(label + " -> threw", threw, err);
+}
+
 int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const path exeDir = path(argv[0]).parent_path();
@@ -50,24 +72,39 @@ int main(int argc, char **argv) {
   const path dummy = (argc > 1 && argv[1] && argv[1][0]) ? path(argv[1]) : (fx / "ornith_meta_dummy.gguf");
   const path meta = (argc > 2 && argv[2] && argv[2][0]) ? path(argv[2]) : (fx / "ornith_meta_meta.gguf");
   const path bad = (argc > 3 && argv[3] && argv[3][0]) ? path(argv[3]) : (fx / "ornith_meta_bad.gguf");
-  const path reject = (argc > 4 && argv[4] && argv[4][0]) ? path(argv[4]) : (fx / "ornith_meta_reject.gguf");
+  const path rejInterval = (argc > 4 && argv[4] && argv[4][0]) ? path(argv[4]) : (fx / "ornith_meta_reject_interval.gguf");
+  const path rejNextn = (argc > 5 && argv[5] && argv[5][0]) ? path(argv[5]) : (fx / "ornith_meta_reject_nextn.gguf");
+  const path rejBoundary = (argc > 6 && argv[6] && argv[6][0]) ? path(argv[6]) : (fx / "ornith_meta_reject_boundary.gguf");
+  const path rejBlock0 = (argc > 7 && argv[7] && argv[7][0]) ? path(argv[7]) : (fx / "ornith_meta_reject_block0.gguf");
 
-  if (!exists(dummy) || !exists(meta) || !exists(bad) || !exists(reject)) {
+  if (!exists(dummy) || !exists(meta) || !exists(bad) || !exists(rejInterval) ||
+      !exists(rejNextn) || !exists(rejBoundary) || !exists(rejBlock0)) {
     std::fprintf(stderr, "qwen35moe: ERROR: metadata fixture not found (need tools/pack_qwen35moe_meta.py):\n");
-    std::fprintf(stderr, "   %s %s %s\n", dummy.string().c_str(), meta.string().c_str(), bad.string().c_str());
+    std::fprintf(stderr, "   %s %s %s %s %s %s %s\n",
+                 dummy.string().c_str(), meta.string().c_str(), bad.string().c_str(),
+                 rejInterval.string().c_str(), rejNextn.string().c_str(),
+                 rejBoundary.string().c_str(), rejBlock0.string().c_str());
     std::fprintf(stderr, "   run: python tools/pack_qwen35moe_meta.py %s/ornith_meta_dummy.gguf "
-                         "%s/ornith_meta_meta.gguf %s/ornith_meta_bad.gguf\n", fx.string().c_str(),
-                         fx.string().c_str(), fx.string().c_str());
+                         "%s/ornith_meta_meta.gguf %s/ornith_meta_bad.gguf %s/ornith_meta_reject_interval.gguf "
+                         "%s/ornith_meta_reject_nextn.gguf %s/ornith_meta_reject_boundary.gguf "
+                         "%s/ornith_meta_reject_block0.gguf\n",
+                 fx.string().c_str(), fx.string().c_str(), fx.string().c_str(),
+                 fx.string().c_str(), fx.string().c_str(), fx.string().c_str(), fx.string().c_str());
     return 2;
   }
   std::printf("qwen35moe: metadata-only config test (no weights / no GPU / no model):\n");
-  std::printf("  dummy = %s\n", dummy.string().c_str());
-  std::printf("  meta  = %s\n", meta.string().c_str());
-  std::printf("  bad   = %s\n", bad.string().c_str());
+  std::printf("  dummy    = %s\n", dummy.string().c_str());
+  std::printf("  meta     = %s\n", meta.string().c_str());
+  std::printf("  bad      = %s\n", bad.string().c_str());
+  std::printf("  rejInterval = %s\n", rejInterval.string().c_str());
+  std::printf("  rejNextn   = %s\n", rejNextn.string().c_str());
+  std::printf("  rejBoundary = %s\n", rejBoundary.string().c_str());
+  std::printf("  rejBlock0  = %s\n", rejBlock0.string().c_str());
 
-  // Case 1: build the native Config from the qwen35moe.* metadata.
+  // Case 1: build the native Config from the valid qwen35moe.* metadata (40
+  // primary, 10 full-attention, 30 GDN).
   try {
-    std::puts("  Case 1 - load_gguf_kv + config_from_gguf(248320):");
+    std::puts("  Case 1 - load_gguf_kv + config_from_gguf(248320) [valid 41/1/4]:");
     Checkpoint ck(dummy);                       // dummy -> parse_header path, no model load
     ck.load_gguf_kv(meta);                      // metadata-only KV walk, no tensor reads
     ck.config_from_gguf(248320);                 // dispatch -> config_from_qwen35moe
@@ -93,7 +130,6 @@ int main(int argc, char **argv) {
     expect("expertFf", k.expertFf, (uint32_t)512);
     expect("sharedFf", k.sharedFf, (uint32_t)512);
     expect("convKernel", k.convKernel, (uint32_t)4);
-
     expect("rotaryDim", k.rotaryDim, (uint32_t)64);
     check("ropeTheta ~1e7", std::abs(double(k.ropeTheta) - 1e7) < 1.0);
     check("eps ~1e-5 (f32)", std::abs(double(k.eps) - 1e-5) < 1e-5);
@@ -111,7 +147,6 @@ int main(int argc, char **argv) {
         if (k.fullAttention[L]) gotFa.push_back((uint32_t)L);
       check("fullAttention exact FA indices (3,7,11,15,19,23,27,31,35,39)", gotFa == expFa,
             std::to_string(gotFa.size()));
-      expect("layer 40 excluded from primary schedule (size==40)", k.fullAttention.size(), (size_t)40);
       expect("GDN linKeyHeads", k.linKeyHeads, (uint32_t)16);
       expect("GDN linValueHeads", k.linValueHeads, (uint32_t)32);
       expect("GDN linKeyDim", k.linKeyDim, (uint32_t)128);
@@ -142,19 +177,14 @@ int main(int argc, char **argv) {
     check("rejected (threw)", threw, err);
   }
 
+  // Cases 3-6: each invalid field is rejected independently (one invalid field per
+  // fixture). The assertion is the exception, not a degenerate Config value.
   {
-    std::puts("  Case 3 - parser guards on degenerate qwen35moe.* metadata (interval 0, nextn>block):");
-    Checkpoint ck(dummy);
-    ck.load_gguf_kv(reject);
-    bool threw = false;
-    try {
-      ck.config_from_gguf(248320);
-    } catch (const std::exception &) { threw = true; }
-    check("degenerate config did not throw", !threw);
-    const Config &k2 = ck.config();
-    check("interval 0 -> fullAttention empty (no invented default)", k2.fullAttention.empty());
-    check("nextn > block_count -> k.layers degenerate, not a valid 40 (!= 40)", k2.layers != 40u);
-    expect("nextn underflow exact 0xFFFFFFFF (41-42)", k2.layers, (uint32_t)0xFFFFFFFFu);
+    std::puts("  Cases 3-6 - independent rejection of each invalid metadata field:");
+    assert_throws(dummy, rejInterval, "interval=0 (invalid full_attention_interval)");
+    assert_throws(dummy, rejNextn, "nextn=42 (nextn >= block_count)");
+    assert_throws(dummy, rejBoundary, "nextn=41 (nextn == block_count boundary)");
+    assert_throws(dummy, rejBlock0, "block_count=0 (invalid block_count)");
   }
 
   std::printf("qwen35moe: %zu check(s) failed\n", (unsigned long long)g_failures);
