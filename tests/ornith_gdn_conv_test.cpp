@@ -23,6 +23,13 @@
 // out-of-tolerance, zero guard corruption. Each run in an independent OS
 // process; spirv-val --target-env vulkan1.3 exit 0.
 
+//
+// Conv B (additive, this file only): persistent GDN convolution-ring
+// continuity across five consecutive single-token GPU dispatches. The ring
+// device address is preserved across dispatches; ring_new compared EXACTLY
+// (std::memcmp), y with the standard tolerance. Same kernel, same ABI, same
+// shader — only the test is extended. Conv A preserved.
+//
 #include "vk.hpp"
 
 #include <cmath>
@@ -171,15 +178,12 @@ struct ConvRef {
 
 static double silu(double x) { return x / (1.0 + std::exp(-x)); }
 
-static void reference(const Layout &l, ConvRef &ref) {
-  const float *x = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.x.payload));
-  const uint16_t *w = reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload));
-  const float *ring = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ring.payload));
-
+static void reference_core(const float *x, const uint16_t *w, const float *ring_in,
+                           std::vector<float> &ring_out, std::vector<float> &y_out) {
   const uint64_t nRing = ringBytes() / 4;   // 3*C = 24576 vec4 -> FP32 count
   const uint64_t nY = yBytes() / 4;         // C = 8192 vec4 -> FP32 count
-  ref.ring_new.assign(nRing, 0.0f);
-  ref.y.assign(nY, 0.0f);
+  ring_out.assign(nRing, 0.0f);
+  y_out.assign(nY, 0.0f);
 
   const uint64_t C4u = (uint64_t)C4;
 
@@ -193,9 +197,9 @@ static void reference(const Layout &l, ConvRef &ref) {
       const uint32_t c4 = head * 32u + lane;
       const uint64_t c4u = (uint64_t)c4;
       // ring vec4 read (F4 buffer): index c4, C4+c4, 2C4+c4
-      const float *r0 = ring + c4u * 4;
-      const float *r1 = ring + (C4u + c4u) * 4;
-      const float *r2 = ring + (2u * C4u + c4u) * 4;
+      const float *r0 = ring_in + c4u * 4;
+      const float *r1 = ring_in + (C4u + c4u) * 4;
+      const float *r2 = ring_in + (2u * C4u + c4u) * 4;
       const float *xcv = x + c4u * 4;
       for (uint32_t k = 0; k < 4u; ++k) {
         h0[lane][k] = double(r0[k]);
@@ -234,12 +238,12 @@ static void reference(const Layout &l, ConvRef &ref) {
     for (uint32_t lane = 0; lane < 32u; ++lane) {
       const uint32_t c4 = head * 32u + lane;
       const uint64_t c4u = (uint64_t)c4;
-      float *yv = ref.y.data() + c4u * 4;
+      float *yv = y_out.data() + c4u * 4;
       for (uint32_t k = 0; k < 4u; ++k) yv[k] = (float)o[lane][k];
       // ring_new: c4 <- h1, C4+c4 <- h2, 2C4+c4 <- xc
-      float *r0 = ref.ring_new.data() + c4u * 4;
-      float *r1 = ref.ring_new.data() + (C4u + c4u) * 4;
-      float *r2 = ref.ring_new.data() + (2u * C4u + c4u) * 4;
+      float *r0 = ring_out.data() + c4u * 4;
+      float *r1 = ring_out.data() + (C4u + c4u) * 4;
+      float *r2 = ring_out.data() + (2u * C4u + c4u) * 4;
       for (uint32_t k = 0; k < 4u; ++k) {
         r0[k] = (float)h1[lane][k];
         r1[k] = (float)h2[lane][k];
@@ -248,6 +252,15 @@ static void reference(const Layout &l, ConvRef &ref) {
     }
   }
 }
+
+static void reference(const Layout &l, ConvRef &ref) {
+  const float *x = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.x.payload));
+  const uint16_t *w = reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload));
+  const float *ring = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ring.payload));
+  reference_core(x, w, ring, ref.ring_new, ref.y);
+}
+
+
 
 // ---------------------------------------------------------------------------
 // Fixture: deterministic, numerically well-conditioned signed-uniform inputs.
@@ -381,6 +394,136 @@ static RunResult run_once(vk::Gpu &g, const vk::Pipeline &convPipe) {
 // ---------------------------------------------------------------------------
 // main: enumerate 780M, build gdn_conv pipeline, run, verify, exit 0/1.
 // ---------------------------------------------------------------------------
+
+
+// ---------------------------------------------------------------------------
+// Conv B: persistent GDN convolution-ring continuity across five consecutive
+// single-token GPU dispatches. The ring device address is allocated ONCE and
+// reused across all five dispatches (the GPU preserves the ring allocation);
+// each dispatch's ring_new becomes the input ring of the next dispatch.
+//
+//   CPU sequence reference: 5 sequential reference_core computations, each
+//     consuming the ring left by the previous one. seq.ring_new[i], seq.y[i].
+//   GPU: five consecutive single-token dispatches (begin/dispatch/submit_wait),
+//     each reusing the SAME ring device address and writing to its own y buffer.
+//   Acceptance: every ring state compared EXACTLY (std::memcmp); every y
+//     output compared with the standard tolerance; zero guard corruption.
+//   Numerical comparisons 5*(C + 3*C) = 163840.
+// ---------------------------------------------------------------------------
+struct SeqRef {
+  std::vector<float> ring_new[5];  // ring state after each dispatch (3*C FP32)
+  std::vector<float> y[5];         // output after each dispatch (C FP32)
+};
+
+static void sequence_reference(const float *x, const uint16_t *w,
+                               const std::vector<float> &ring0, SeqRef &seq) {
+  std::vector<float> state = ring0;
+  for (int i = 0; i < 5; ++i) {
+    reference_core(x, w, state.data(), seq.ring_new[i], seq.y[i]);
+    state = seq.ring_new[i];   // ring carries forward for the next dispatch
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Run five consecutive single-token dispatches on the genuine 780M, preserving
+// the ring allocation across dispatches; compare ring_new EXACTLY (memcmp) and
+// y with tolerance.
+// ---------------------------------------------------------------------------
+struct SeqResult {
+  uint32_t total, ringMatch, ringNonmatch, yMatch, yNonfinite, yNonmatch, guardCorrupt;
+  double maxRingErr, maxYErr;
+};
+
+static SeqResult run_sequence(vk::Gpu &g, const vk::Pipeline &convPipe) {
+  Layout l = allocate(g);
+  guard::GuardedBuffer ys[5];
+  for (int i = 0; i < 5; ++i) ys[i] = guard::make(g, yBytes(), "y");
+  fill_fixture(l);
+
+  const float *x = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.x.payload));
+  const uint16_t *w = reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload));
+  const float *ring0p = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ring.payload));
+  std::vector<float> ring0(ring0p, ring0p + ringBytes() / 4);
+  SeqRef seq;
+  sequence_reference(x, w, ring0, seq);
+
+  // Push constants: x, w, ring SHARED across all 5 dispatches; per-dispatch y.
+  ConvPush p[5];
+  for (int i = 0; i < 5; ++i) {
+    p[i] = ConvPush{};
+    p[i].x = l.x.device;
+    p[i].w = l.w.device;
+    p[i].ring = l.ring.device;
+    p[i].y = ys[i].device;
+    p[i].C = C;
+    p[i].qkHeads = QK_HEADS;
+    p[i].dk = DK;
+    p[i].eps = (float)EPS_D;
+  }
+
+  SeqResult r{};
+  const uint64_t nRing = ringBytes() / 4;   // 3*C = 24576
+  const uint64_t nY = yBytes() / 4;         // C = 8192
+  r.total = (uint32_t)(5u * (uint64_t)(C + nRing));   // 5*(C + 3C) = 163840
+  r.ringMatch = r.ringNonmatch = r.yMatch = r.yNonfinite = r.yNonmatch = r.guardCorrupt = 0;
+  r.maxRingErr = r.maxYErr = 0.0;
+
+  uint32_t guardCorrupt = 0;
+
+  for (int i = 0; i < 5; ++i) {
+    // Consecutive single-token dispatch; ring device address preserved across
+    // dispatches, each dispatch writes to its own y buffer.
+    g.begin();
+    g.dispatch(convPipe, p[i], GX, 1u, 1u);
+    g.submit_wait();
+
+    auto *ringp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload));
+    auto *yp = reinterpret_cast<float *>(reinterpret_cast<char *>(ys[i].payload));
+
+    // Exact ring comparison (bit-for-bit) against the CPU sequence reference.
+    if (0 != std::memcmp(ringp, seq.ring_new[i].data(),
+                         (std::size_t)(nRing * sizeof(float))))
+      ++r.ringNonmatch; else ++r.ringMatch;
+
+    // y output compared with the standard tolerance.
+    for (uint64_t e = 0; e < nY; ++e) {
+      double got = yp[e];
+      double exp = seq.y[i][e];
+      if (!std::isfinite(got)) {
+        ++r.yNonfinite;
+      } else {
+        double diff = std::abs(got - exp);
+        if (diff > r.maxYErr) r.maxYErr = diff;
+        if (!within_tol(got, exp)) ++r.yNonmatch; else ++r.yMatch;
+      }
+    }
+
+    // Guards: l.x, l.w, l.ring, ys[i].
+    uint32_t pC = 0, sC = 0;
+    verify_guards(l.ring, pC, sC); guardCorrupt += pC + sC;
+    verify_guards(l.x, pC, sC); guardCorrupt += pC + sC;
+    verify_guards(l.w, pC, sC); guardCorrupt += pC + sC;
+    verify_guards(ys[i], pC, sC); guardCorrupt += pC + sC;
+  }
+
+  r.guardCorrupt = guardCorrupt;
+
+  std::printf("ornith_gdn_conv[B]: ring5=%llu y5=%llu ringMatch=%llu ringNonmatch=%llu "
+              "yMatch=%llu yNonfinite=%llu yNonmatch=%llu guardCorrupt=%llu maxRingErr=%g "
+              "maxYErr=%g\n",
+              (unsigned long long)(5u * (unsigned long long)nRing),
+              (unsigned long long)(5u * (unsigned long long)nY),
+              (unsigned long long)r.ringMatch, (unsigned long long)r.ringNonmatch,
+              (unsigned long long)r.yMatch, (unsigned long long)r.yNonfinite,
+              (unsigned long long)r.yNonmatch, (unsigned long long)guardCorrupt,
+              r.maxRingErr, r.maxYErr);
+
+  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base);
+  for (int i = 0; i < 5; ++i) g.free(ys[i].base);
+  return r;
+}
+
+
 int main(int argc, char **argv) {
   const std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
   const std::filesystem::path spvDir = (argc > 1 && argv[1] && argv[1][0])
@@ -417,8 +560,13 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  RunResult r = run_once(g, convPipe);
-  bool ok = (r.guardCorrupt == 0) && (r.nonfinite == 0) && (r.nonmatch == 0);
-  std::printf("ornith_gdn_conv: %s\n", ok ? "PASS" : "FAIL");
-  return ok ? 0 : 1;
+  RunResult rA = run_once(g, convPipe);
+  SeqResult rB = run_sequence(g, convPipe);
+  bool okA = (rA.guardCorrupt == 0) && (rA.nonfinite == 0) && (rA.nonmatch == 0);
+  bool okB = (rB.guardCorrupt == 0) && (rB.yNonfinite == 0) && (rB.yNonmatch == 0) &&
+             (rB.ringNonmatch == 0);
+  std::printf("ornith_gdn_conv: Conv A %s  Conv B %s\n", okA ? "PASS" : "FAIL",
+              okB ? "PASS" : "FAIL");
+  std::printf("ornith_gdn_conv: %s\n", (okA && okB) ? "PASS" : "FAIL");
+  return (okA && okB) ? 0 : 1;
 }
