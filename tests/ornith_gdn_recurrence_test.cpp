@@ -1245,7 +1245,7 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
 
   // Acceptance over all four stages + guard integrity.
   ConvRecNormResult r{};
-  r.total = nOut + nRing + nState + nOut;  // conv out + ring + rec raw + final state + norm out
+  r.total = ((uint64_t)T * C) + nRing + nOut + nState + nOut;  // conv out(T*C=40960) + ring(nRing) + rec raw(nOut) + final state(nState) + norm out(nOut) = 630784
   r.outMatch = r.ringMatch = r.rawMatch = r.stateMatch = r.normMatch = 0;
   r.outNonfinite = r.ringNonfinite = r.rawNonfinite = r.stateNonfinite = r.normNonfinite = 0;
   r.outNonmatch = r.ringNonmatch = r.rawNonmatch = r.stateNonmatch = r.normNonmatch = 0;
@@ -1765,13 +1765,135 @@ int main(int argc, char **argv) {
   // Fixture E: integrated GDN block numerical test. One GPU command record
   // dispatches gdn_conv_b -> compute barrier -> gdn_rec_s4 (the conv output `y`
   // IS the rec `qkv` buffer, same device address fed to both); a separate
-  // submission dispatches gdn_norm_gate on the raw recurrence output. T=4.
+  // submission dispatches gdn_norm_gate on the raw recurrence output. T=5.
   // ===========================================================================
   {
     const uint32_t TE = 5u;
     const uint32_t xStrideE = C;   // xStride == C => no padding
     ConvRecNormResult re = run_conv_rec_norm(g, convPipe, recPipe, normPipe, TE, xStrideE);
     all_ok &= re.ok;
+  }
+
+  // ===========================================================================
+  // Fixture F: sequential GDN fallback (gdn_rec_s) fused sequential-recurrence
+  // acceptance. Dispatches the small sequential kernel gdn_rec_s on the genuine
+  // AMD Radeon 780M: one 512-thread workgroup per head (gl_WorkGroupID.x = h),
+  // fused RMSNorm + SiLU gate applied in-place to the raw output (out_ != 0),
+  // reading/writing the recurrent state S ONCE (single-pass). Verifies the fused
+  // output (20480) + final recurrent state (524288) against an independent CPU
+  // reference. T=5. Modified only tests/ornith_gdn_recurrence_test.cpp +
+  // DEVELOPMENT_STATUS.md. No shader, routing, tensor, weight, or inference change.
+  // ===========================================================================
+  {
+    const uint32_t TF = 5u;
+    const uint64_t nOutF = (uint64_t)TF * V_HEADS * 128u;   // 20480
+    const uint64_t nStateF = (uint64_t)V_HEADS * 128u * 128u; // 524288
+
+    // Sequential-fallback pipeline: {0u} (QWEN4=0), sizeof(RecSPush)=96 push.
+    const std::vector<uint32_t> recSSpec{0u};
+    const auto recSPipe = g.pipeline(spvDir / "gdn_rec_s.spv", sizeof(RecSPush), recSSpec);
+    if (recSPipe.pipeline == VK_NULL_HANDLE) {
+      std::fprintf(stderr, "ornith_gdn_recurrence: ERROR: gdn_rec_s pipeline creation failed\n");
+      return 2;
+    }
+
+    Layout l = allocate(g, TF);
+    std::vector<float> initStateF((uint64_t)nStateF);
+    fill_fixture_c(l, TF, initStateF);   // deterministic nonuniform inputs + stateIn
+
+    // Independent CPU reference computed BEFORE the GPU dispatch, from the
+    // immutable initial state + the actual uploaded inputs.
+    RecRef raw;
+    raw.final_out.resize(nOutF);
+    raw.final_state.resize(nStateF);
+    std::memset(raw.final_out.data(), 0, sizeof(float) * raw.final_out.size());
+    std::memset(raw.final_state.data(), 0, sizeof(float) * raw.final_state.size());
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t j = 0; j < VALUE; ++j)
+        reference(l, h, j, TF, initStateF, raw);
+
+    // Norm reference weight vector, read from the actual uploaded BF16 words in
+    // l.normW (even 0x3F80, odd 0x3F00), not a hardcoded constant.
+    std::vector<uint16_t> normWvF((uint64_t)V_HEADS * 128u);
+    {
+      const uint16_t *uw = reinterpret_cast<const uint16_t *>(reinterpret_cast<const char *>(l.normW.payload));
+      for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i) normWvF[i] = uw[i];
+    }
+    // Gate vector, laid out like out_ (gate[(t*vHeads+h)*128+j]).
+    std::vector<float> gatevF((uint64_t)TF * V_HEADS * 128u);
+    for (uint32_t t = 0; t < TF; ++t)
+      for (uint32_t h = 0; h < V_HEADS; ++h)
+        for (uint32_t j = 0; j < 128u; ++j)
+          gatevF[(uint64_t(t) * V_HEADS + h) * 128u + j] =
+            0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
+
+    std::vector<float> expF((uint64_t)nOutF, 0.0f);
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t t = 0; t < TF; ++t)
+        norm_reference(raw.final_out, h, t, TF, normWvF, gatevF, expF, NormErrMode::None, 1e-5f);
+
+    // NaN-fill the fused output payload (GPU is solely responsible for writing it).
+    fill_nan(l.out.payload, (uint64_t)(l.out.payloadBytes / sizeof(float)));
+
+    RecSPush rs{};
+    rs.qkv = l.qkv.device; rs.ab = l.ab.device; rs.alog = l.alog.device;
+    rs.dtb = l.dtb.device; rs.stateIn = l.stateIn.device; rs.stateOut = l.stateOut.device;
+    rs.out = l.out.device; rs.normW = l.normW.device; rs.gate = l.gate.device;
+    rs.qkHeads = QK_HEADS; rs.vHeads = V_HEADS; rs.T = TF; rs.C = C;
+    rs.gateStride = GATE_STRIDE; rs.eps = 1e-5f;
+
+    // Dispatch gdn_rec_s: one 512-thread workgroup per head (gx = vHeads),
+    // specialization {0u}. The fused RMSNorm + SiLU gate is applied in-place to
+    // the raw output (out_ != 0); the recurrent state is written once to stateOut.
+    g.begin();
+    g.dispatch(recSPipe, rs, V_HEADS, 1u, 1u);
+    g.submit_wait();
+
+    auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
+    auto *statep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.stateOut.payload));
+
+    uint32_t outNonfinite = 0, outNonmatch = 0; double maxOutErr = 0.0;
+    for (uint64_t e = 0; e < nOutF; ++e) {
+      double got = outp[e], expv = expF[e];
+      if (!std::isfinite(got)) { ++outNonfinite; }
+      else {
+        double d = std::abs(got - expv);
+        if (d > maxOutErr) maxOutErr = d;
+        if (!within_tol(got, expv)) ++outNonmatch;
+      }
+    }
+    uint32_t stateNonfinite = 0, stateNonmatch = 0; double maxStateErr = 0.0;
+    for (uint64_t e = 0; e < nStateF; ++e) {
+      double got = statep[e], expv = raw.final_state[e];
+      if (!std::isfinite(got)) { ++stateNonfinite; }
+      else {
+        double d = std::abs(got - expv);
+        if (d > maxStateErr) maxStateErr = d;
+        if (!within_tol(got, expv)) ++stateNonmatch;
+      }
+    }
+    uint32_t guardCorrupt = 0; uint64_t gChecked = 0;
+    {
+      uint32_t pC = 0, sC = 0;
+      gChecked += verify_guards(l.stateIn, pC, sC); guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.stateOut, pC, sC); guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.out, pC, sC); guardCorrupt += pC + sC;
+    }
+    bool f_ok = (outNonfinite == 0) && (outNonmatch == 0) && (stateNonfinite == 0)
+        && (stateNonmatch == 0) && (guardCorrupt == 0);
+    std::printf("ornith_gdn_fixtureF [%s]: fused out matched(<=tol)=%llu nonfinite=%u "
+        "nonmatch=%u maxOutErr=%g | state matched(<=tol)=%llu nonfinite=%u "
+        "nonmatch=%u maxStateErr=%g | guardCorrupt=%u gChecked=%llu  %s\n",
+        f_ok ? "PASS" : "FAIL", (unsigned long long)(nOutF - outNonmatch - outNonfinite),
+        (unsigned)outNonfinite, (unsigned)outNonmatch, maxOutErr,
+        (unsigned long long)(nStateF - stateNonmatch - stateNonfinite),
+        (unsigned)stateNonfinite, (unsigned)stateNonmatch, maxStateErr,
+        (unsigned)guardCorrupt, (unsigned long long)gChecked, f_ok ? "PASS" : "FAIL");
+    all_ok &= f_ok;
+
+    g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
+    g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base);
+    g.free(l.normW.base); g.free(l.gate.base);
   }
 
   // -----------------------------------------------------------------------
