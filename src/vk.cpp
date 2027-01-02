@@ -1179,6 +1179,16 @@ eng::SharedMem Gpu::shaderSharedMemory(const std::filesystem::path &spv) const {
     return eng::SharedMem{true, 50176};
   if (name == "attn_fa_lowmem.spv")
     return eng::SharedMem{true, 512};
+  // Explicit-contract GDN recurrence routing (Phase 3B.4E.2C.4A): the
+  // chunkwise parallel cooperative-matrix kernel (gdn_rec_b.spv) declares
+  // 59520 B of Shared-variable memory, exceeding the 780M 32768 B limit,
+  // so the small-batch sequential kernel (gdn_rec_s.spv, 1536 B) is the
+  // device-compatible path. Both requirements are derived from the GLSL
+  // source and are NOT recomputed by runtime SPIR-V reflection.
+  if (name == "gdn_rec_b.spv")
+    return eng::SharedMem{true, 59520};
+  if (name == "gdn_rec_s.spv")
+    return eng::SharedMem{true, 1536};
   return eng::SharedMem{false, 0};
 }
 

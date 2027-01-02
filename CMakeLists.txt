@@ -186,6 +186,14 @@ target_include_directories(fa_route_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(fa_route_probe tests/fa_route_probe.cpp src/vk.cpp)
 target_include_directories(fa_route_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(fa_route_probe PRIVATE Vulkan::Vulkan)
+# gdn_route_test: self-contained deterministic GDN recurrent routing decision
+# test (Phase 3B.4E.2C.4A). Host cases run pure C++ (no Vulkan); the physical
+# probe links vk.cpp + Vulkan::Vulkan, reflects gdn_rec_b/gdn_rec_s via
+# vk::Gpu shaderSharedMemory, and creates only the device-compatible gdn_rec_s
+# pipeline on the genuine 780M.
+add_executable(gdn_route_test tests/gdn_route_test.cpp src/vk.cpp)
+target_include_directories(gdn_route_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(gdn_route_test PRIVATE Vulkan::Vulkan)
 add_executable(fa_slice_test tests/qwen36_fa_slice.cpp)
 target_include_directories(fa_slice_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # fa_slice_gpu: test + vk.cpp, -DTEST_FA_GPU, -lvulkan
