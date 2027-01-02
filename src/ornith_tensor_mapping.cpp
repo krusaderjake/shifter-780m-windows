@@ -21,6 +21,38 @@
 
 namespace ornith {
 
+// Extracts the "blk.N" layer index from a descriptor name. Returns false on
+// malformed names (any non-digit, signed, or overflowing index). Reads the
+// name only (metadata), never a value. Public so the metadata test can drive
+// the M4 guard directly; callers fall back to the same rejection via map_expert.
+
+bool parse_layer(const std::string& name, uint32_t& layer) {
+  const std::string needle = "blk.";
+  const auto b = name.find(needle);
+  if (b == std::string::npos) return false;
+  size_t p = b + needle.size();
+  std::string num;
+  // Reject malformed / signed / overflowing / partially parsed layer indices.
+  while (p < name.size() && name[p] != '.') {
+    if (name[p] < '0' || name[p] > '9') return false;   // any non-digit rejects (incl. leading sign)
+    num += name[p];
+    ++p;
+  }
+  if (num.empty()) return false;
+  // Accumulate digits into 64-bit with explicit overflow detection, so an
+  // overflowing layer index is rejected instead of aborting a 32-bit
+  // std::stoul (MSVC's stoul aborts when the value cannot fit unsigned long).
+  unsigned long long acc = 0;
+  bool over = false;
+  for (size_t k = 0; k < num.size(); ++k) {
+    const unsigned long long next = acc * 10 + (unsigned long long)(num[k] - '0');
+    if (next < acc || next > (unsigned long long)UINT32_MAX) { over = true; break; }
+    acc = next;
+  }
+  if (over) return false;  // reject overflowing / too-long layer index
+  layer = static_cast<uint32_t>(acc);
+  return true;
+}
 namespace {
 
 // Native expert slot is 0 (the stacked slot); all 256 stacked experts share it.
@@ -28,27 +60,6 @@ constexpr uint32_t kNativeExpertSlot = 0;
 // qwen35moe stacked expert count (from qwen35moe.expert_count metadata).
 constexpr uint64_t kExpertCount = 256;
 
-// Extracts the "blk.N" layer index from a descriptor name. Returns false on
-// malformed names. Reads the name only (metadata), never a value.
-bool parse_layer(const std::string& name, uint32_t& layer) {
-  const std::string needle = "blk.";
-  const auto b = name.find(needle);
-  if (b == std::string::npos) return false;
-  size_t p = b + needle.size();
-  std::string num;
-  while (p < name.size() && name[p] != '.') {
-    if (!num.empty() && (name[p] < '0' || name[p] > '9')) return false;
-    num += name[p];
-    ++p;
-  }
-  if (num.empty()) return false;
-  try {
-    layer = static_cast<uint32_t>(std::stoul(num));
-  } catch (const std::exception&) {
-    return false;
-  }
-  return true;
-}
 
 // Extracts the projection (gate|up|down) recorded between the "ffn_" prefix and
 // the "_exps" suffix. The underscore that precedes "exps" is the delimiter; the

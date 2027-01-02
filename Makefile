@@ -3,7 +3,8 @@ CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initiali
 WITH_HSA ?= 0
 BUILD := build
 SRC := src
-OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/serve.o $(BUILD)/main.o
+OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/serve.o $(BUILD)/ornith_tensor_mapping.o $(BUILD)/main.o
+ENGINE_OBJS := $(filter-out $(BUILD)/main.o,$(OBJS))
 SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
 
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
@@ -50,6 +51,20 @@ $(BUILD)/sampler_test: tests/sampler_test.cpp $(BUILD)/sampler.o
 
 test-sampler: $(BUILD)/sampler_test
 	$(BUILD)/sampler_test
+
+$(BUILD)/ornith_tensor_mapping_test: tests/ornith_tensor_mapping_test.cpp src/ornith_tensor_mapping.cpp $(SRC)/ornith_tensor_mapping.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< src/ornith_tensor_mapping.cpp -o $@
+
+test-ornith-mapping: $(BUILD)/ornith_tensor_mapping_test
+	$(BUILD)/ornith_tensor_mapping_test
+
+$(BUILD)/qwen35moe_meta_config_test: tests/qwen35moe_meta_config_test.cpp $(ENGINE_OBJS) $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< $(ENGINE_OBJS) -o $@
+
+test-qwen35moe-meta: $(BUILD)/qwen35moe_meta_config_test
+	$(BUILD)/qwen35moe_meta_config_test
 
 $(BUILD)/gdn_split_test: tests/gdn_split_test.cpp $(SRC)/gdn_split.hpp $(SRC)/checkpoint.hpp
 	@mkdir -p $(BUILD)
@@ -111,7 +126,7 @@ $(BUILD)/spv/.stamp: $(SHADERS)
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean hip test-grammar test-device test-sampler
+.PHONY: all clean hip test-grammar test-device test-sampler test-ornith-mapping test-qwen35moe-meta test-ornith-mapping test-qwen35moe-meta
 
 $(BUILD)/hip/%.hsaco: hip/%.hip hip/hipmini.h
 	@mkdir -p $(BUILD)/hip

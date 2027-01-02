@@ -80,6 +80,11 @@ struct StackedLayout {
 // tensors are mapped). Pure metadata: never reads tensor values.
 bool map_expert(const TensorDescriptor& d, NativeContract& c, StackedLayout& layout);
 
+// Extracts the "blk.N" layer index from a descriptor name. Returns false on
+// malformed names (any non-digit, signed, or overflowing index). Reads the name
+// only (metadata), never a value.
+bool parse_layer(const std::string& name, uint32_t& layer);
+
 // Metadata-only expert registration gate for the GGUF loader. Given a GGUF
 // expert tensor *descriptor* and the expected native geometry, validates that
 // the descriptor is a GPU expert codec (info(type).gpu) with the exact expected

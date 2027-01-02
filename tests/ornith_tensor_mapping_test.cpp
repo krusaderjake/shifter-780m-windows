@@ -336,6 +336,38 @@ int main() {
     }
   }
 
+  // ---- register_expert payload reconciliation (M2): a payload_bytes that does
+  // not match the descriptor's derived extent must be rejected. The mapper
+  // computes payload_bytes = row_bytes(type, n0) * n1 * experts; a mismatched
+  // payload is rejected, reconciling e.payload_bytes with g.bytes.
+  {
+    std::puts("  register_expert payload reconciliation (M2 - wrong extent):");
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "down"; e.K = 512u; e.N = 2048u;
+      e.type = 10; e.experts = 256u;
+      e.payload_bytes = (uint64_t)168u * 2048u * 255u;  // wrong: 255 experts, not the derived 256
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_down_exps.weight", kDown, 10), e, row, eb, pb);
+      expect("down Q2_K wrong extent rejected (payload mismatch)", ok, false);
+      expect("down Q2_K wrong extent row_bytes stays 0", row, (uint32_t)0u);
+    }
+  }
+
+  // ---- parse_layer guards (M4): malformed / signed / overflowing layer indices
+  // rejected. Reads only metadata (name), never a value.
+  {
+    std::puts("  parse_layer guards (M4 - malformed/signed/overflow):");
+    uint32_t layer = 0;
+    check("overflow (>UINT32_MAX) rejected", !parse_layer("blk.4294967297.ffn_down_exps.weight", layer) && layer == 0);
+    check("signed (-1) rejected", !parse_layer("blk.-1.ffn_down_exps.weight", layer) && layer == 0);
+    check("malformed (letter) rejected", !parse_layer("blk.a.ffn_down_exps.weight", layer) && layer == 0);
+    check("empty index rejected", !parse_layer("blk..ffn_down_exps.weight", layer) && layer == 0);
+    uint32_t good = 0;
+    check("valid (42) parsed", parse_layer("blk.42.ffn_down_exps.weight", good) && good == 42u);
+  }
+
+
   // ---- Metadata-only invariant: this test constructs descriptors from name +
   // shape + type only; it never opens a file or reads a tensor value. Asserted
   // by construction above.

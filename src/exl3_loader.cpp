@@ -1734,6 +1734,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       // Ornith expert gate: route the info(type).gpu gate + shape check through the
       // shared register_expert helper (requires a GPU expert codec; 3D-or-4D-trailing-1
       // normalized by map_expert). Non-Ornith keeps the inline checks.
+      uint32_t row_bytes = 0; uint64_t eb = 0, pb = 0;
       if (is_ornith) {
         // M1 fix: derive the projection (gate|up|down) from the spec key,
         // matching parse_projection, instead of the broken substr slice.
@@ -1748,11 +1749,19 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         e.N = sp.N;
         e.type = g.type;
         e.experts = k.experts;
-        e.payload_bytes = ggml_ref::row_bytes(g.type, sp.K) * sp.N * uint64_t(k.experts);
-        uint32_t row_bytes = 0; uint64_t eb = 0, pb = 0;
+        e.payload_bytes = g.bytes;
         if (!ornith::register_expert(ornith::TensorDescriptor{gname, g.dims, g.type}, e, row_bytes, eb, pb))
-  throw Error("GGUF " + gname + " rejected by expert registration gate");
-      }
+          throw Error("GGUF " + gname + " rejected by expert registration gate");
+        } else {
+          // M3: non-Ornith inline guards (restored from 1f03a87). The GPU codec
+          // gate + 3D shape check stay inline for the non-Ornith route.
+          if (!gi.gpu)
+            throw Error("GGUF " + gname + ": ggml type " + std::to_string(g.type) + " (" + gi.name +
+                        ") has no GPU expert kernel");
+          if (g.dims.size() != 3 || g.dims[0] != sp.K || g.dims[1] != sp.N || g.dims[2] != k.experts)
+            throw Error("GGUF " + gname + " has an unexpected shape");
+          row_bytes = uint32_t(ggml_ref::row_bytes(g.type, sp.K));
+        }
       // Kernel geometry: whole 64-weight K steps (gemm_iqh) and whole 128-row tiles.
       if (sp.K % 256u || sp.N % 128u) throw Error("GGUF " + gname + ": K must be a multiple of 256, N of 128");
       const std::string wname = shP + sp.sh;
@@ -1764,7 +1773,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       w.n = uint64_t(k.experts) * sp.N;
       w.k = sp.K;
       w.ggmlType = g.type;
-      w.ggmlRowBytes = uint32_t(ggml_ref::row_bytes(g.type, sp.K));
+      w.ggmlRowBytes = row_bytes;   // M2: validated row_bytes output (register_expert for Ornith; inline for non-Ornith)
       w.core = wname + ".ggml";
       weights_[wname] = std::move(w);
       typeCount[std::string(L == k.layers ? "mtp " : "") + sp.gg + " " + gi.name]++;
