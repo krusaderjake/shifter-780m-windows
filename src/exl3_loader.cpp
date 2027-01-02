@@ -1735,7 +1735,12 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       // shared register_expert helper (requires a GPU expert codec; 3D-or-4D-trailing-1
       // normalized by map_expert). Non-Ornith keeps the inline checks.
       if (is_ornith) {
-        const std::string proj = std::string(sp.gg).substr(4, std::string(sp.gg).size() - 11);
+        // M1 fix: derive the projection (gate|up|down) from the spec key,
+        // matching parse_projection, instead of the broken substr slice.
+        const std::string gk = sp.gg;
+        const size_t e_exps = gk.find("_exps");
+        const std::string proj = (e_exps == std::string::npos)
+            ? std::string{} : gk.substr(4u, e_exps - 4u);
         ornith::ExpertRegistration e;
         e.layer = L;
         e.projection = proj;
