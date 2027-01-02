@@ -1217,7 +1217,7 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 
 
 
-## Phase 3B.4E.3C.4C.1: Ornith Common Dense Registration (M1-M2 production) **COMPLETE — M1-M2 implemented + M3 build/run verified; M4 commit+push pending**
+## Phase 3B.4E.3C.4C.1: Ornith Common Dense Registration (M1-M2 production) **COMPLETE — M1-M2 implemented + M3 build/run verified + M4 commit/push done (82ca795, fast-forward; local HEAD == remote HEAD)**
 
 - **Status.** M1-M2 implemented and compiled; M3 build/run complete (all three targets green); M4 commit+push pending (this session).
 
@@ -1237,4 +1237,4 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Pre-existing (unrelated to M1-M2).** `build\spv/*.spv` report "Invalid SPIR-V magic number" on `spirv-val` (shaders may be stub/empty) — build-condition flag for a later investigation, not blocking this commit.
 
 - **Git.** branch `windows-port`, HEAD `b4f8622` (== `origin/windows-port`), in sync. Commit **only** the assignment files: `src/exl3_loader.cpp`, `tests/ornith_gdn_packing_test.cpp`, `DEVELOPMENT_STATUS.md`; leave the pre-existing untracked artifacts (`8`, `concat_probe.exe`, `concat_probe.obj`, `scratch/`) uncommitted. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
-- **Work State.** M3 build/run verified (all green, exit 0); M4 commit+push pending.
+- **Work State.** M3 build/run verified (all green, exit 0); M4 commit/push done (82ca795, fast-forward; local HEAD == remote HEAD).
