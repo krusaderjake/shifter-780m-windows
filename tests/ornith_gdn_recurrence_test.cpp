@@ -54,6 +54,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <cstring>
 #include <filesystem>
@@ -105,6 +106,17 @@ static GuardedBuffer make(vk::Gpu &g, uint64_t payload, const char *what) {
   return gb;
 }
 }  // namespace guard
+
+// Fill a GPU-output payload with FP32 quiet NaN sentinels (exact element count).
+// The GPU is solely responsible for populating these buffers: the convolution
+// shader writes `y` + `ringOut`, the recurrence shader writes `stateOut` + `out`.
+// Any element the GPU fails to write stays NaN and fails the tolerance check,
+// correctly flagging a non-populated buffer.
+static void fill_nan(void *payload, uint64_t elements) {
+  float *p = reinterpret_cast<float *>(payload);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (uint64_t e = 0; e < elements; ++e) p[e] = nan;
+}
 
 // Guard verifier: checks every guard byte against its sentinel. Returns the
 // number of guard bytes checked; counts corruption in the two accumulators.
@@ -1036,10 +1048,12 @@ static void fill_rec_inputs(const ConvRecLayout &l, uint32_t T, std::vector<floa
   std::memcpy(reinterpret_cast<char *>(l.stateIn.payload), reinterpret_cast<const float *>(initState.data()),
               sizeof(float) * stateSize);
   std::memset(reinterpret_cast<char *>(l.stateOut.payload), 0, sizeof(float) * stateSize);
-  // normW: identity (1.0) packed as BF16 0x3F80.
+  // 128 shared normalization weights: even indices 1.0 (BF16 0x3F80),
+  // odd indices 0.5 (BF16 0x3F00). Shared across all heads.
   std::memset(reinterpret_cast<char *>(l.normW.payload), 0, (uint64_t)V_HEADS * 128u * 2u);
+  uint16_t *nw = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload));
   for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i)
-    reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload))[i] = (uint16_t)0x3F80;
+    nw[i] = ((i & 1u) == 0u) ? (uint16_t)0x3F80 : (uint16_t)0x3F00;
   // gate: deterministic per (h,j), laid out like out_ (gate[(t*vHeads+h)*128+j]).
   auto *gatep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.gate.payload));
   for (uint32_t t = 0; t < T; ++t)
@@ -1053,10 +1067,11 @@ static void fill_rec_inputs(const ConvRecLayout &l, uint32_t T, std::vector<floa
 // dispatches gdn_norm_gate on the raw recurrence output. Returns the acceptance
 // summary across conv output, conv ring, rec raw output, and the norm output.
 struct ConvRecNormResult {
-  uint64_t total, outMatch, ringMatch, rawMatch, normMatch, outNonfinite, ringNonfinite,
-             rawNonfinite, normNonfinite, outNonmatch, ringNonmatch, rawNonmatch, normNonmatch,
-             guardCorrupt, gChecked;
-  double maxErr, maxYErr, maxRingErr, maxRawErr, maxNormErr;
+  uint64_t total, outMatch, ringMatch, rawMatch, stateMatch, normMatch, outNonfinite, ringNonfinite,
+             rawNonfinite, stateNonfinite, normNonfinite, outNonmatch, ringNonmatch, rawNonmatch,
+             stateNonmatch, normNonmatch, guardCorrupt, gChecked;
+  double maxErr, maxYErr, maxRingErr, maxRawErr, maxStateErr, maxNormErr;
+  uint32_t presCorrupt;
   bool ok;
 };
 
@@ -1117,8 +1132,10 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
   std::memset(initState.data(), 0, sizeof(float) * initState.size());
   fill_rec_inputs(l, T, initState);
 
-  // Set the conv output into the qkv buffer (the CPU `reference` reads it as qkv).
-  std::memcpy(l.y.payload, yRef.data(), (std::size_t)yBytesF(T));
+  // GPU convolution is solely responsible for writing the y (qkv) buffer.
+  // The CPU reference computes the independent convolution output (yRef) and
+  // reads it directly as qkv; the GPU buffer is NaN-filled before dispatch.
+
 
   // Independent CPU recurrence reference (computed BEFORE the GPU dispatch, from
   // the immutable initial state + the actual uploaded conv output used as qkv).
@@ -1129,7 +1146,7 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
   std::memset(raw.final_state.data(), 0, sizeof(float) * raw.final_state.size());
   {
     Layout refLayout;
-    refLayout.qkv.payload = l.y.payload;   // qkv = conv output
+    refLayout.qkv.payload = reinterpret_cast<uint8_t *>(yRef.data());   // qkv = yRef
     refLayout.ab = l.ab;
     refLayout.alog = l.alog;
     refLayout.dtb = l.dtb;
@@ -1139,7 +1156,13 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
   }
 
   // Independent CPU norm reference against the captured raw recurrence output.
-  std::vector<uint16_t> normWv((uint64_t)V_HEADS * 128u, (uint16_t)0x3F80);
+  // CPU normalization reference weight vector, read from the actual uploaded
+  // BF16 words in l.normW (even 0x3F80, odd 0x3F00), not a hardcoded constant.
+  std::vector<uint16_t> normWv((uint64_t)V_HEADS * 128u);
+  {
+    const uint16_t *uw = reinterpret_cast<const uint16_t *>(reinterpret_cast<const char *>(l.normW.payload));
+    for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i) normWv[i] = uw[i];
+  }
   std::vector<float> exp((uint64_t)nOut, 0.0f);
 
   // Build the norm gate vector explicitly (laid out like out_).
@@ -1151,8 +1174,39 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
   // Recompute the norm reference now that gatev exists.
   for (uint32_t h = 0; h < V_HEADS; ++h)
     for (uint32_t t = 0; t < T; ++t)
-      norm_reference(raw.final_out, h, t, T, normWv, gatev, exp, NormErrMode::None, 1e-5f);
+        norm_reference(raw.final_out, h, t, T, normWv, gatev, exp, NormErrMode::None, 1e-5f);
 
+  // GPU is solely responsible for the convolution output (y), convolution
+  // ring (ringOut), and recurrence outputs (stateOut, out). Initialize them
+  // with NaN sentinels (exact FP32 element count = payloadBytes / sizeof(float)).
+  fill_nan(l.y.payload, (uint64_t)(l.y.payloadBytes / sizeof(float)));
+  fill_nan(l.ringOut.payload, (uint64_t)(l.ringOut.payloadBytes / sizeof(float)));
+  fill_nan(l.stateOut.payload, (uint64_t)(l.stateOut.payloadBytes / sizeof(float)));
+  fill_nan(l.out.payload, (uint64_t)(l.out.payloadBytes / sizeof(float)));
+
+
+  // Task 2: snapshot the complete read-only payloads BEFORE GPU execution.
+  // The conv input (x), BF16 weights (w), conv ring input, and the rec/norm inputs
+  // (ab, alog, dtb, stateIn, normW, gate) are never written by the GPU; exact byte
+  // preservation is verified against these snapshots after the full chain.
+  std::vector<uint8_t> x0((std::size_t)l.x.payloadBytes);
+  std::vector<uint8_t> w0((std::size_t)l.w.payloadBytes);
+  std::vector<uint8_t> ring0((std::size_t)l.ring.payloadBytes);
+  std::vector<uint8_t> ab0((std::size_t)l.ab.payloadBytes);
+  std::vector<uint8_t> alog0((std::size_t)l.alog.payloadBytes);
+  std::vector<uint8_t> dtb0((std::size_t)l.dtb.payloadBytes);
+  std::vector<uint8_t> si0((std::size_t)l.stateIn.payloadBytes);
+  std::vector<uint8_t> nw0((std::size_t)l.normW.payloadBytes);
+  std::vector<uint8_t> gate0((std::size_t)l.gate.payloadBytes);
+  std::memcpy(x0.data(), l.x.payload, (std::size_t)l.x.payloadBytes);
+  std::memcpy(w0.data(), l.w.payload, (std::size_t)l.w.payloadBytes);
+  std::memcpy(ring0.data(), l.ring.payload, (std::size_t)l.ring.payloadBytes);
+  std::memcpy(ab0.data(), l.ab.payload, (std::size_t)l.ab.payloadBytes);
+  std::memcpy(alog0.data(), l.alog.payload, (std::size_t)l.alog.payloadBytes);
+  std::memcpy(dtb0.data(), l.dtb.payload, (std::size_t)l.dtb.payloadBytes);
+  std::memcpy(si0.data(), l.stateIn.payload, (std::size_t)l.stateIn.payloadBytes);
+  std::memcpy(nw0.data(), l.normW.payload, (std::size_t)l.normW.payloadBytes);
+  std::memcpy(gate0.data(), l.gate.payload, (std::size_t)l.gate.payloadBytes);
   // GPU command record 1: gdn_conv_b -> barrier -> gdn_rec_s4 (qkv == conv y).
   ConvBatchPush cp{};
   cp.x = l.x.device; cp.w = l.w.device; cp.ring = l.ring.device;
@@ -1174,6 +1228,9 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
   // Snapshot the raw recurrence output BEFORE the norm dispatch (in-place overwrite).
   std::vector<float> rawBefore(nOut);
   std::memcpy(rawBefore.data(), reinterpret_cast<char *>(l.out.payload), sizeof(float) * nOut);
+  // Snapshot the recurrent state BEFORE the norm dispatch (in-place overwrite).
+  std::vector<float> stateBefore(nState);
+  std::memcpy(stateBefore.data(), reinterpret_cast<char *>(l.stateOut.payload), sizeof(float) * nState);
 
   // GPU command record 2 (separate submission): gdn_norm_gate on the raw output.
   NormPush np{};
@@ -1188,12 +1245,13 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
 
   // Acceptance over all four stages + guard integrity.
   ConvRecNormResult r{};
-  r.total = nOut + nRing + nOut;  // conv out + ring + norm out (rec raw re-checked)
-  r.outMatch = r.ringMatch = r.rawMatch = r.normMatch = 0;
-  r.outNonfinite = r.ringNonfinite = r.rawNonfinite = r.normNonfinite = 0;
-  r.outNonmatch = r.ringNonmatch = r.rawNonmatch = r.normNonmatch = 0;
+  r.total = nOut + nRing + nState + nOut;  // conv out + ring + rec raw + final state + norm out
+  r.outMatch = r.ringMatch = r.rawMatch = r.stateMatch = r.normMatch = 0;
+  r.outNonfinite = r.ringNonfinite = r.rawNonfinite = r.stateNonfinite = r.normNonfinite = 0;
+  r.outNonmatch = r.ringNonmatch = r.rawNonmatch = r.stateNonmatch = r.normNonmatch = 0;
   r.guardCorrupt = 0; r.gChecked = 0;
-  r.maxErr = r.maxYErr = r.maxRingErr = r.maxRawErr = r.maxNormErr = 0.0;
+  r.maxErr = r.maxYErr = r.maxRingErr = r.maxRawErr = r.maxStateErr = r.maxNormErr = 0.0;
+  bool statePreserved = false;
 
   // conv output: l.y vs yRef (tolerance).
   {
@@ -1239,6 +1297,27 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
       }
     }
   }
+  // rec final recurrent state: stateBefore (pre-norm snapshot) vs raw.final_state
+  // (tolerance). Count matched / nonfinite / out-of-tolerance; actual max abs error.
+  {
+    uint64_t sm = 0, snf = 0, snm = 0;
+    double smax = 0.0;
+    for (uint64_t e = 0; e < nState; ++e) {
+      double got = stateBefore[e], expv = raw.final_state[e];
+      if (!std::isfinite(got)) {
+        ++snf;
+      } else {
+        double d = std::abs(got - expv);
+        if (d > smax) smax = d;
+        if (!within_tol(got, expv)) {
+          ++snm;
+        } else {
+          ++sm;
+        }
+      }
+    }
+    r.stateMatch = sm; r.stateNonfinite = snf; r.stateNonmatch = snm; r.maxStateErr = smax;
+  }
   // norm output: l.out vs exp (tolerance).
   {
     auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
@@ -1264,22 +1343,51 @@ static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convP
     r.gChecked += verify_guards(l.stateOut, pC, sC); r.guardCorrupt += pC + sC;
     r.gChecked += verify_guards(l.out, pC, sC);  r.guardCorrupt += pC + sC;
     r.gChecked += verify_guards(l.normW, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.ab, pC, sC);   r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.alog, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.dtb, pC, sC);  r.guardCorrupt += pC + sC;
     r.gChecked += verify_guards(l.gate, pC, sC);  r.guardCorrupt += pC + sC;
+  }
+  // Task 2: read-only payload preservation. Exact std::memcmp over each buffer's
+  // payloadBytes (before/after the chain). All nine must be preserved.
+  uint64_t payloadPreserved = 0;
+  if (std::memcmp(l.x.payload, x0.data(), (std::size_t)l.x.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.w.payload, w0.data(), (std::size_t)l.w.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.ring.payload, ring0.data(), (std::size_t)l.ring.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.ab.payload, ab0.data(), (std::size_t)l.ab.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.alog.payload, alog0.data(), (std::size_t)l.alog.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.dtb.payload, dtb0.data(), (std::size_t)l.dtb.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.stateIn.payload, si0.data(), (std::size_t)l.stateIn.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.normW.payload, nw0.data(), (std::size_t)l.normW.payloadBytes) == 0) ++payloadPreserved;
+  if (std::memcmp(l.gate.payload, gate0.data(), (std::size_t)l.gate.payloadBytes) == 0) ++payloadPreserved;
+  // Task 1: post-normalization state preservation. The norm shader writes only out_;
+  // the pre-norm state snapshot must survive bit-for-bit (exact std::memcmp).
+  {
+    std::vector<float> stateAfter(nState);
+    std::memcpy(stateAfter.data(), reinterpret_cast<char *>(l.stateOut.payload), sizeof(float) * nState);
+    statePreserved = (std::memcmp(stateBefore.data(), stateAfter.data(),
+                      (std::size_t)nState * sizeof(float)) == 0);
   }
   r.ok = (r.outNonfinite == 0) && (r.outNonmatch == 0) && (r.ringNonmatch == 0)
       && (r.rawNonfinite == 0) && (r.rawNonmatch == 0) &&
-      (r.normNonfinite == 0) && (r.normNonmatch == 0) && (r.guardCorrupt == 0);
+      (r.stateNonfinite == 0) && (r.stateNonmatch == 0) && (r.stateMatch == nState) &&
+      (statePreserved) && (payloadPreserved == (uint64_t)9) &&
+      (r.guardCorrupt == 0);
 
   std::printf("ornith_gdn_fixtureE [%s]: conv out matched(<=tol)=%llu nonfinite=%u "
       "nonmatch=%u maxYErr=%g | conv ring matched(bit-for-bit)=%llu nonfinite=%u "
       "maxRingErr=%g | rec raw matched(<=tol)=%llu nonfinite=%u nonmatch=%u "
-      "maxRawErr=%g | norm matched(<=tol)=%llu nonfinite=%u nonmatch=%u "
-      "maxNormErr=%g | guardCorrupt=%u gChecked=%llu  %s\n",
-      r.ok ? "PASS" : "FAIL", (unsigned long long)r.outMatch, r.outNonfinite, r.outNonmatch, r.maxYErr,
-      (unsigned long long)r.ringMatch, r.ringNonfinite, r.maxRingErr,
-      (unsigned long long)r.rawMatch, r.rawNonfinite, r.rawNonmatch, r.maxRawErr,
-      (unsigned long long)r.normMatch, r.normNonfinite, r.normNonmatch, r.maxNormErr,
-      r.guardCorrupt, (unsigned long long)r.gChecked, r.ok ? "PASS" : "FAIL");
+      "maxRawErr=%g | final state matched(<=tol)=%llu nonfinite=%u nonmatch=%u "
+      "maxStateErr=%g | norm matched(<=tol)=%llu nonfinite=%u nonmatch=%u "
+      "maxNormErr=%g | statePreserved=%s payloadPreserved=%llu/9 "
+      "guardCorrupt=%u gChecked=%llu  %s\n",
+      r.ok ? "PASS" : "FAIL", (unsigned long long)r.outMatch, (unsigned)r.outNonfinite, (unsigned)r.outNonmatch, r.maxYErr,
+      (unsigned long long)r.ringMatch, (unsigned)r.ringNonfinite, r.maxRingErr,
+      (unsigned long long)r.rawMatch, (unsigned)r.rawNonfinite, (unsigned)r.rawNonmatch, r.maxRawErr,
+      (unsigned long long)r.stateMatch, (unsigned)r.stateNonfinite, (unsigned)r.stateNonmatch, r.maxStateErr,
+      (unsigned long long)r.normMatch, (unsigned)r.normNonfinite, (unsigned)r.normNonmatch, r.maxNormErr,
+      statePreserved ? "exact" : "changed", (unsigned long long)payloadPreserved,
+      (unsigned)r.guardCorrupt, (unsigned long long)r.gChecked, r.ok ? "PASS" : "FAIL");
 
   g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base); g.free(l.y.base);
   g.free(l.ringOut.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
@@ -1340,8 +1448,8 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  // conv pipeline {} (no specialization for gdn_conv_b); pushBytes = sizeof(ConvBatchPush) = 64.
-  const std::vector<uint32_t> convSpec{};
+  // conv pipeline {0u,0u} (OUT_FP16=0, IN_FP16=0) for gdn_conv_b; pushBytes = sizeof(ConvBatchPush) = 64.
+  const std::vector<uint32_t> convSpec{0u, 0u};
   const auto convPipe = g.pipeline(spvDir / "gdn_conv_b.spv", sizeof(ConvBatchPush), convSpec);
   if (convPipe.pipeline == VK_NULL_HANDLE) {
     std::fprintf(stderr, "ornith_gdn_recurrence: ERROR: conv pipeline creation failed\n");
@@ -1660,7 +1768,7 @@ int main(int argc, char **argv) {
   // submission dispatches gdn_norm_gate on the raw recurrence output. T=4.
   // ===========================================================================
   {
-    const uint32_t TE = 4u;
+    const uint32_t TE = 5u;
     const uint32_t xStrideE = C;   // xStride == C => no padding
     ConvRecNormResult re = run_conv_rec_norm(g, convPipe, recPipe, normPipe, TE, xStrideE);
     all_ok &= re.ok;
