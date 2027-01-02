@@ -145,6 +145,100 @@ int main() {
     }());
   }
 
+  // ---- concat_qkv_gate: [q | k | v] rows | [z] rows -> [q | k | v | z].
+  {
+    std::puts("  concat_qkv_gate (qkv rows | gate rows):");
+    // Small exact geometry: 3 qkv rows + 2 gate rows, H=4 -> 5 rows x 4 cols.
+    const uint64_t qkvR = 3u, gateR = 2u, H = 4u, block = size_t(qkvR) * H;
+    std::vector<float> qkv(block), gate(size_t(gateR) * H);
+    for (size_t i = 0; i < block; ++i) qkv[i] = (float)(i + 1);
+    for (size_t i = 0; i < gate.size(); ++i) gate[i] = (float)(1000 + i);
+    auto out = concat_qkv_gate(qkv, gate, qkvR, gateR, H);
+    expect("concat_qkv_gate size", (uint64_t)out.size(), (uint64_t)(block + size_t(gateR) * H));
+    bool layout = true;
+    for (size_t i = 0; i < block; ++i)
+      if (out[i] != qkv[i]) layout = false;
+    check("concat_qkv_gate first block == qkv (data copied, not zeros)", layout);
+    bool after = true;
+    for (size_t i = 0; i < gate.size(); ++i)
+      if (out[block + i] != gate[i]) after = false;
+    check("concat_qkv_gate second block == gate", after);
+
+    // Real H=2048 stride, modest row counts: 12 qkv + 4 gate rows -> 16 rows x 2048.
+    const uint64_t rH = 2048u, rQ = 12u, rG = 4u;
+    std::vector<float> rq(size_t(rQ) * rH), rg(size_t(rG) * rH);
+    for (size_t i = 0; i < rq.size(); ++i) rq[i] = (float)(i);
+    for (size_t i = 0; i < rg.size(); ++i) rg[i] = (float)(1000000 + i);
+    auto rout = concat_qkv_gate(rq, rg, rQ, rG, rH);
+    expect("concat_qkv_gate real size", (uint64_t)rout.size(), (uint64_t)(size_t(rQ + rG) * rH));
+    bool rok = true;
+    for (size_t i = 0; i < rq.size(); ++i)
+      if (rout[i] != rq[i]) rok = false;
+    check("concat_qkv_gate real H2048 first == qkv", rok);
+    bool rgok = true;
+    for (size_t i = 0; i < rg.size(); ++i)
+      if (rout[size_t(rQ) * rH + i] != rg[i]) rgok = false;
+    check("concat_qkv_gate real H2048 second == gate", rgok);
+
+    // Rejection: qkv smaller than expectQkvRows*H throws.
+    check("concat_qkv_gate rejects short qkv", [&]() {
+      try { (void)concat_qkv_gate(build({1.0f, 2.0f}), build({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f}), 3u, 2u, 4u); return false; }
+      catch (const std::exception &) { return true; }
+    }());
+    // Rejection: gate smaller than expectGateRows*H throws (qkv is exactly correct here).
+    check("concat_qkv_gate rejects short gate", [&]() {
+      try { (void)concat_qkv_gate(build({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f}), build({1.0f}), 3u, 2u, 4u); return false; }
+      catch (const std::exception &) { return true; }
+    }());
+  }
+
+  // ---- concat_alpha_beta: [alpha] rows | [beta] rows -> [alpha | beta].
+  {
+    std::puts("  concat_alpha_beta (alpha rows | beta rows):");
+    // Small exact geometry: 3 alpha rows + 2 beta rows, H=4 -> 5 rows x 4 cols.
+    const uint64_t alphaR = 3u, betaR = 2u, H = 4u, block = size_t(alphaR) * H;
+    std::vector<float> alpha(block), beta(size_t(betaR) * H);
+    for (size_t i = 0; i < block; ++i) alpha[i] = (float)(i + 1);
+    for (size_t i = 0; i < beta.size(); ++i) beta[i] = (float)(1000 + i);
+    auto out = concat_alpha_beta(alpha, beta, alphaR, betaR, H);
+    expect("concat_alpha_beta size", (uint64_t)out.size(), (uint64_t)(block + size_t(betaR) * H));
+    bool layout = true;
+    for (size_t i = 0; i < block; ++i)
+      if (out[i] != alpha[i]) layout = false;
+    check("concat_alpha_beta first block == alpha (data copied, not zeros)", layout);
+    bool after = true;
+    for (size_t i = 0; i < beta.size(); ++i)
+      if (out[block + i] != beta[i]) after = false;
+    check("concat_alpha_beta second block == beta", after);
+
+    // Real H=2048 stride, modest row counts: 6 alpha + 4 beta rows -> 10 rows x 2048.
+    const uint64_t rH = 2048u, ra = 6u, rb = 4u;
+    std::vector<float> rs(size_t(ra) * rH), bs(size_t(rb) * rH);
+    for (size_t i = 0; i < rs.size(); ++i) rs[i] = (float)(i);
+    for (size_t i = 0; i < bs.size(); ++i) bs[i] = (float)(1000000 + i);
+    auto rout = concat_alpha_beta(rs, bs, ra, rb, rH);
+    expect("concat_alpha_beta real size", (uint64_t)rout.size(), (uint64_t)(size_t(ra + rb) * rH));
+    bool rok = true;
+    for (size_t i = 0; i < rs.size(); ++i)
+      if (rout[i] != rs[i]) rok = false;
+    check("concat_alpha_beta real H2048 first == alpha", rok);
+    bool bbok = true;
+    for (size_t i = 0; i < bs.size(); ++i)
+      if (rout[size_t(ra) * rH + i] != bs[i]) bbok = false;
+    check("concat_alpha_beta real H2048 second == beta", bbok);
+
+    // Rejection: alpha smaller than expectAlphaRows*H throws.
+    check("concat_alpha_beta rejects short alpha", [&]() {
+      try { (void)concat_alpha_beta(build({1.0f, 2.0f}), build({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f}), 3u, 2u, 4u); return false; }
+      catch (const std::exception &) { return true; }
+    }());
+    // Rejection: beta smaller than expectBetaRows*H throws (alpha is exactly correct here).
+    check("concat_alpha_beta rejects short beta", [&]() {
+      try { (void)concat_alpha_beta(build({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f}), build({1.0f}), 3u, 2u, 4u); return false; }
+      catch (const std::exception &) { return true; }
+    }());
+  }
+
   const char *status = g_failures == 0 ? "PASS" : "FAIL";
   std::printf("\nornith: %s (%d failure%s)\n", status, g_failures, g_failures == 1 ? "" : "es");
   return g_failures == 0 ? 0 : 1;

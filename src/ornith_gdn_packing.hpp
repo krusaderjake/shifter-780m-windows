@@ -69,4 +69,45 @@ inline void a_log_transform(std::vector<float> &a) {
   }
 }
 
+// Concatenate the separate Ornith QKV and gate projections into the single GDN
+// query projection [Q | K | V | Z]. Ornith stores these as two safetensor
+// tensors (attn_qkv + attn_gate) with NO head permutations, so the concatenation
+// is simply the qkv rows followed by the gate (Z) rows. Validates the row and
+// dimension counts and rejects (throws) on any mismatch. H is the shared
+// projection width (rows * H == payload).
+inline std::vector<float> concat_qkv_gate(const std::vector<float> &qkv, const std::vector<float> &gate,
+          uint64_t expectQkvRows, uint64_t expectGateRows, uint64_t H) {
+  const size_t qkvBytes = size_t(expectQkvRows) * H, gateBytes = size_t(expectGateRows) * H;
+  if (qkv.size() < qkvBytes)
+    throw std::runtime_error("concat_qkv_gate: attn_qkv smaller than " + std::to_string(expectQkvRows) +
+                             " rows x " + std::to_string(H));
+  if (gate.size() < gateBytes)
+    throw std::runtime_error("concat_qkv_gate: attn_gate smaller than " + std::to_string(expectGateRows) +
+                             " rows x " + std::to_string(H));
+  std::vector<float> out(qkvBytes + gateBytes);
+  std::memcpy(out.data(), qkv.data(), qkvBytes * sizeof(float));
+  std::memcpy(out.data() + qkvBytes, gate.data(), gateBytes * sizeof(float));
+  return out;
+}
+
+// Concatenate the separate Ornith alpha and beta projections into the single
+// GDN a-projection [alpha | beta]. Ornith stores these as two safetensor
+// tensors (ssm_alpha + ssm_beta) with NO swap. The concatenation is simply the
+// alpha rows followed by the beta rows. Validates the row and dimension counts
+// and rejects (throws) on any mismatch. H is the shared projection width.
+inline std::vector<float> concat_alpha_beta(const std::vector<float> &alpha, const std::vector<float> &beta,
+          uint64_t expectAlphaRows, uint64_t expectBetaRows, uint64_t H) {
+  const size_t alphaBytes = size_t(expectAlphaRows) * H, betaBytes = size_t(expectBetaRows) * H;
+  if (alpha.size() < alphaBytes)
+    throw std::runtime_error("concat_alpha_beta: ssm_alpha smaller than " + std::to_string(expectAlphaRows) +
+                             " rows x " + std::to_string(H));
+  if (beta.size() < betaBytes)
+    throw std::runtime_error("concat_alpha_beta: ssm_beta smaller than " + std::to_string(expectBetaRows) +
+                             " rows x " + std::to_string(H));
+  std::vector<float> out(alphaBytes + betaBytes);
+  std::memcpy(out.data(), alpha.data(), alphaBytes * sizeof(float));
+  std::memcpy(out.data() + alphaBytes, beta.data(), betaBytes * sizeof(float));
+  return out;
+}
+
 } // namespace ornith

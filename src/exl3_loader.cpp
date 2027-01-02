@@ -1904,7 +1904,9 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         if (isMtp) reg_i8(name, W, N, K); else reg_dense(name, W, N, K);
       };
       // Hyper-connections: the GGUF norms already carry the +1, down and inject are one tensor.
+      // Ornith has no HC tensors; the separate-tensor path skips the loop.
       for (auto [gh, sh] : {std::pair<const char *, const char *>{"hc_attn", "hc_attn"}, {"hc_ffn", "hc_ffn"}}) {
+        if (is_ornith) continue;
         reg_vec(sp + sh + ".norm", f32(g + gh + "_norm.weight", 1, HCD), 1, HCD, false);
         auto di = f32(g + gh + "_down_inject.weight", LR + k.hcCount, HCD);
         reg_i8(sp + sh + ".down_inject", di.data(), LR + k.hcCount, HCD);
@@ -1934,7 +1936,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         reg_vec(sp + "ple.norm_conv", f32(g + "ple_norm_conv.weight", 1, HCD), 1, HCD, false);
         reg_vec(sp + "ple.conv1d", ornith::transpose_convolution(f32(g + "ple_conv1d.weight", HCD, 4), HCD), 4u, HCD, false);
       }
-      if (!fullAttn) {
+      if (!fullAttn && !is_ornith) {
         // GDN: llama.cpp already put the V heads in tiled order (= shifter's perm32).
         // [q | k | v | z] rows; llama.cpp already put the V heads in tiled order (= shifter's perm32).
         const uint32_t VH = k.linValueHeads, KD = k.linKeyHeads * k.linKeyDim, VD = VH * k.linValueDim;
@@ -1950,6 +1952,27 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         reg_vec(sp + "gdn.dt_bias", f32(g + "ssm_dt.bias", 1, VH), 1u, VH, false);
         reg_vec(sp + "gdn.convolution", ornith::transpose_convolution(f32(g + "ssm_conv1d.weight", 2u * KD + VD, 4), 2u * KD + VD), 4u,
                 2u * KD + VD, true);
+        reg_vec(sp + "gdn.norm", f32(g + "ssm_norm.weight", 1, k.linValueDim), 1u, k.linValueDim, true);
+      } else if (is_ornith && !fullAttn) {
+        // Ornith separate-tensor GDN: attn_qkv + attn_gate and ssm_alpha + ssm_beta are
+        // independent safetensors with NO head permutations. Concatenate via the packing
+        // helpers (no swap) and reuse the shared SSM output/projection registrations.
+        const uint32_t VH = k.linValueHeads, KD = k.linKeyHeads * k.linKeyDim, VD = VH * k.linValueDim;
+        auto qkv = f32(g + "attn_qkv.weight", 2u * KD + VD, H);
+        auto gate = f32(g + "attn_gate.weight", VD, H);
+        auto ab = ornith::concat_qkv_gate(qkv, gate, 2u * KD + VD, VD, H);
+        reg_i8(sp + "gdn.query", ab.data(), 2u * KD + 2u * VD, H);
+        auto wo = f32(g + "ssm_out.weight", H, VD);
+        reg_dense(sp + "gdn.output", wo.data(), H, VD);
+        auto alpha = f32(g + "ssm_alpha.weight", VH, H);
+        auto beta = f32(g + "ssm_beta.weight", VH, H);
+        auto abp = ornith::concat_alpha_beta(alpha, beta, VH, VH, H);
+        reg_vec(sp + "gdn.a_projection", abp, 2u * VH, H, true);
+        auto a = f32(g + "ssm_a", 1, VH); // -exp(A_log)
+        ornith::a_log_transform(a);
+        reg_vec(sp + "gdn.a_log", a, 1u, VH, false);
+        reg_vec(sp + "gdn.dt_bias", f32(g + "ssm_dt.bias", 1, VH), 1u, VH, false);
+        reg_vec(sp + "gdn.convolution", ornith::transpose_convolution(f32(g + "ssm_conv1d.weight", 2u * KD + VD, 4), 2u * KD + VD), 4u, 2u * KD + VD, true);
         reg_vec(sp + "gdn.norm", f32(g + "ssm_norm.weight", 1, k.linValueDim), 1u, k.linValueDim, true);
       } else {
         const uint32_t qRows = k.heads * k.headDim, kvRows = k.kvHeads * k.headDim;
