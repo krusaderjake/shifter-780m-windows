@@ -1238,3 +1238,33 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 
 - **Git.** branch `windows-port`, HEAD `b4f8622` (== `origin/windows-port`), in sync. Commit **only** the assignment files: `src/exl3_loader.cpp`, `tests/ornith_gdn_packing_test.cpp`, `DEVELOPMENT_STATUS.md`; leave the pre-existing untracked artifacts (`8`, `concat_probe.exe`, `concat_probe.obj`, `scratch/`) uncommitted. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
 - **Work State.** M3 build/run verified (all green, exit 0); M4 commit/push done (82ca795, fast-forward; local HEAD == remote HEAD).
+
+
+## Phase 3B.4E.3C.4C.2: SPIR-V Build Artifact Integrity Recovery **COMPLETE — artifacts genuine + validated; earlier "Invalid magic number" NOT REPRODUCED; GPU regression PASS on genuine 780M; M4 commit/push**
+
+- **Status.** M1 artifact identity established; the earlier reported "Invalid SPIR-V magic number" is NOT REPRODUCED -- all six required artifacts are genuine SPIR-V and validate `exit 0`. M2 no recovery needed. M3 GPU regression PASS on physical AMD Radeon 780M. M4 commit+push pending.
+
+- **M1 -- artifact identity.** Local HEAD `28e8502` == authoritative `origin/windows-port` `28e8502`; branch in sync. Pre-existing untracked scratch preserved (`8`, `concat_probe.exe`, `concat_probe.obj`, `scratch/`). Canonical build dir `build\spv\`. Tools: `C:\VulkanSDK\1.4.370.0\Bin\spirv-val.exe` (exit codes captured) and `C:\VulkanSDK\1.4.370.0\Bin\glslc.exe`. CMake shader target `spv` (`add_custom_target(spv ALL DEPENDS ${SPV_OUTPUTS})`, compiles `src/shaders/*.comp` -> `<build>/spv/<name>.spv` via `glslc --target-env=vulkan1.3 -O`).
+  - `attn_fa_lowmem.spv` -> abs `build\spv\attn_fa_lowmem.spv`, 6320 B, magic `0x07230203` (bytes `03 02 23 07`); spirv-val exit 0.
+  - `gdn_conv.spv` -> abs `build\spv\gdn_conv.spv`, 3920 B, magic `0x07230203`; exit 0.
+  - `gdn_conv_b.spv` -> abs `build\spv\gdn_conv_b.spv`, 9188 B, magic `0x07230203`; exit 0.
+  - `gdn_rec_s4.spv` -> abs `build\spv\gdn_rec_s4.spv`, 19508 B, magic `0x07230203`; exit 0.
+  - `gdn_rec_s.spv` -> abs `build\spv\gdn_rec_s.spv`, 21128 B, magic `0x07230203`; exit 0.
+  - `gdn_norm_gate.spv` -> abs `build\spv\gdn_norm_gate.spv`, 2920 B, magic `0x07230203`; exit 0.
+  All nonzero, genuine little-endian magic, none are stub/empty/custom-container.
+
+- **M2 -- recovery.** Not required. No regeneration attempted; no source/CMake/Vulkan/env changes, no fabrication.
+
+- **M3 -- GPU regression (genuine AMD Radeon 780M, vendor=0x1002, driver=2147483647, type=1):**
+  - `fa_route_test.exe` (-> `ornith_fa_production_test`): 14 checks PASS, exit 0.
+  - `ornith_gdn_conv_test.exe`: Conv A/B/C1/C2/C3/C4/C5 PASS, ring+bit-for-bit ring preservation, `guardCorrupt=0 nonfinite=0`, exit 0.
+  - `ornith_gdn_recurrence_test.exe`: Fixtures A-F + norm + D1/D2 negative controls + CPU M2/M3, `ALL PASS`, `guardCorrupt=0 nonfinite=0`, exit 0.
+  No test harness/tolerance changes.
+
+- **Root cause.** NOT REPRODUCED. The `build\spv\*.spv` artifacts are genuine compiled SPIR-V (correct magic, nonzero sizes) and pass `spirv-val --target-env vulkan1.3`.
+
+- **Data safety.** No weights loaded, no model inspection, no shader-algorithm or routing changes.
+
+- **Git.** branch `windows-port`, HEAD `28e8502` (== `origin/windows-port`), in sync. Commit **only** `DEVELOPMENT_STATUS.md` (the only authorized tracked change); leave pre-existing untracked artifacts (`8`, `concat_probe.exe`, `concat_probe.obj`, `scratch/`) and gitignored `build\spv\*.spv` uncommitted. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
+
+- **Work State.** COMPLETE. Verified in three independent OS processes on the physical 780M (identical PASS, exit 0); all six required shaders validate; commit+push pending.
