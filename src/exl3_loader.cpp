@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1828,7 +1829,14 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         if (!t->empty()) { drop(*t); scatter_.erase(*t); }
       weights_.erase(it);
     };
-    auto reg_i8 = [&](const std::string &name, const float *W, uint32_t N, uint32_t K) {
+    auto reg_i8 = [&](const std::string &name, const float *W, uint32_t N, uint32_t K, const std::vector<Segment> &segs = std::vector<Segment>{}) {
+      if (!segs.empty()) {
+        // Ornith unrotated INT8 (gdn.query) carry exactly one logical segment [begin=0, end=N, scaleIndex=0].
+        assert(segs.size() == 1u);
+        assert(segs[0].begin == 0u);
+        assert(segs[0].end == uint64_t(N));
+        assert(segs[0].scaleIndex == 0u);
+      }
       std::vector<uint8_t> c, sc;
       quantize_i8_channel(W, N, K, c, sc);
       std::lock_guard<std::mutex> lk(mu);
@@ -1842,6 +1850,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       w.k = K;
       w.core = name + ".weight";
       w.outputScale = name + ".scale_out";
+      if (!segs.empty()) w.segments = segs;
       weights_[name] = std::move(w);
     };
     // ENGINE_DENSE_SQ=4|5: gdn/attention projections stored only as the rotated SQ copy (as the EXL3 path).
@@ -1961,7 +1970,9 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         auto qkv = f32(g + "attn_qkv.weight", 2u * KD + VD, H);
         auto gate = f32(g + "attn_gate.weight", VD, H);
         auto ab = ornith::concat_qkv_gate(qkv, gate, 2u * KD + VD, VD, H);
-        reg_i8(sp + "gdn.query", ab.data(), 2u * KD + 2u * VD, H);
+        // Ornith gdn.query INT8 carries exactly one logical segment [begin=0, end=N, scaleIndex=0].
+        std::vector<Segment> querySeg{Segment{0u, uint64_t(2u * KD + 2u * VD), 0u}};
+        reg_i8(sp + "gdn.query", ab.data(), 2u * KD + 2u * VD, H, querySeg);
         auto wo = f32(g + "ssm_out.weight", H, VD);
         reg_dense(sp + "gdn.output", wo.data(), H, VD);
         auto alpha = f32(g + "ssm_alpha.weight", VH, H);
@@ -1997,6 +2008,22 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         for (float &x : kn) x -= 1.0f;
         reg_vec(sp + "attention.query_norm", qn, 1u, k.headDim, true);
         reg_vec(sp + "attention.key_norm", kn, 1u, k.headDim, true);
+        // Ornith residual norms: attn_norm / post_attention_norm are final multipliers;
+        // subtract 1.0 exactly once (generic residual norm adds 1.0).
+        auto inw = f32(g + "attn_norm.weight", 1u, H);
+        for (float &x : inw) x -= 1.0f;
+        reg_vec(sp + "input_norm", inw, 1u, H, true);
+        auto postw = f32(g + "post_attention_norm.weight", 1u, H);
+        for (float &x : postw) x -= 1.0f;
+        reg_vec(sp + "post_attention_norm", postw, 1u, H, true);
+        // slash-style param keys map to dot-style registered weight (mutex-guarded).
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          std::string slash(sp);
+          for (size_t j = 0; j < slash.size(); ++j) { if (slash[j] == '.') slash[j] = '/'; }
+          paramTensor_[slash + "input_norm"] = sp + "input_norm";
+          paramTensor_[slash + "post_attention_norm"] = sp + "post_attention_norm";
+        }
         auto iq = f32(g + "indexer.q_proj.weight", k.indexerHeads * k.indexerHeadDim, H);
         auto ik = f32(g + "indexer.k_proj.weight", k.indexerHeadDim, H);
         iq.insert(iq.end(), ik.begin(), ik.end());

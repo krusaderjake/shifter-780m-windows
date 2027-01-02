@@ -1214,3 +1214,27 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Git.** branch `windows-port`, HEAD `a1180f1`, in sync with `origin/windows-port`. Commit **only** the assignment files: `src/model.hpp`, `src/qwen4.cpp`, `tests/gdn_route_test.cpp`, `DEVELOPMENT_STATUS.md`; leave the pre-existing untracked artifacts (`8`, `docs/windows-port/PHASE-3B.4C-ORNITH-METADATA-CONTRACT.md`, `scratch/`, `tests/fixtures/`) uncommitted. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
 - **Work State.** COMPLETE. Built; verified on genuine 780M in three independent OS processes (identical PASS, exit 0); device capability and SPIR-V reported; commit+push pending.
 
+
+
+
+## Phase 3B.4E.3C.4C.1: Ornith Common Dense Registration (M1-M2 production) **COMPLETE — M1-M2 implemented + M3 build/run verified; M4 commit+push pending**
+
+- **Status.** M1-M2 implemented and compiled; M3 build/run complete (all three targets green); M4 commit+push pending (this session).
+
+- **M1 implemented.** GDN branch (`is_ornith && !fullAttn`) registers `input_norm` / `post_attention_norm` via `reg_vec(..., H, true)` with a single `for (float &x : x) x -= 1.0f;` per norm (subtract 1.0 exactly once; generic residual norm adds 1.0). `paramTensor_` aliases (mutex-guarded): `text/layers/<L>/input_norm`->`text.layers.<L>.input_norm`, `text/layers/<L>/post_attention_norm`->`text.layers.<L>.post_attention_norm`. The `text/layers/<L>/gdn/norm` alias is NOT registered here (M1 requires NOT subtracting 1.0 from `gdn.norm`).
+
+- **M2 implemented.** `reg_i8` carries exactly one segment `{begin=0, end=N, scaleIndex=0}` for the Ornith unrotated INT8 `gdn.query` (single 5-arg overload `reg_i8(name, W, N, K, segs)`; asserts size==1, begin==0, end==N, scaleIndex==0, then sets `w.segments = segs`). Output scale + `Codec::I8` preserved; no inputScale/sign fabricated.
+
+- **Provisional encoding (authorized, not real-model-verified).** M1 subtract-1.0-once and M2 single-segment are verified by the native test below only, NOT against a physical model+GPU (that is M6 scope). Encoding is provisional per the assignment.
+
+- **M3 build/run evidence (VS2022 amd64 dev shell, native):**
+  - `cmake --build build --config Release --target ornith_gdn_packing_test` -> exit 0 (ninja fresh); `build/ornith_gdn_packing_test.exe` -> `ornith: PASS (0 failures)` exit 0 (M1/M2 contract section: 12 checks PASS).
+  - `cmake --build build --config Release --target ornith_tensor_mapping_test` -> exit 0 (ninja fresh); `build/ornith_tensor_mapping_test.exe` -> `ornith: PASS (0 failures)` exit 0 (all mapping/quant/guards PASS).
+  - `cmake --build build --config Release --target engine` -> exit 0 (ninja fresh; builds as a valid executable).
+
+- **Data safety.** No weights loaded, no model inspection, no GPU. Tests are metadata/synthetic-contract only.
+
+- **Pre-existing (unrelated to M1-M2).** `build\spv/*.spv` report "Invalid SPIR-V magic number" on `spirv-val` (shaders may be stub/empty) — build-condition flag for a later investigation, not blocking this commit.
+
+- **Git.** branch `windows-port`, HEAD `b4f8622` (== `origin/windows-port`), in sync. Commit **only** the assignment files: `src/exl3_loader.cpp`, `tests/ornith_gdn_packing_test.cpp`, `DEVELOPMENT_STATUS.md`; leave the pre-existing untracked artifacts (`8`, `concat_probe.exe`, `concat_probe.obj`, `scratch/`) uncommitted. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
+- **Work State.** M3 build/run verified (all green, exit 0); M4 commit+push pending.

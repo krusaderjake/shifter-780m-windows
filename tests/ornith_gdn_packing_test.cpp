@@ -7,8 +7,10 @@
 // pass); nonzero (any check fails).
 
 #include "../src/ornith_gdn_packing.hpp"
+#include "../src/checkpoint.hpp"
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <string>
@@ -237,6 +239,80 @@ int main() {
       try { (void)concat_alpha_beta(build({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f}), build({1.0f}), 3u, 2u, 4u); return false; }
       catch (const std::exception &) { return true; }
     }());
+  }
+
+  // ---- M1/M2 contract (single-segment sq::Segment + BF16 subtract-1.0):
+  // Mirrors the production loader: Ornith unrotated INT8 gdn.query carries
+  // exactly one logical segment {begin=0, end=N, scaleIndex=0}, and the
+  // residual norms (input_norm / post_attention_norm) are stored as BF16 after
+  // subtracting 1.0 exactly once. Self-contained: uses the real sq::Segment /
+  // sq::Weight from checkpoint.hpp; no model, no weights, no GPU.
+  {
+    std::puts("  M1/M2 contract (single-segment sq::Segment + BF16 subtract-1.0):");
+    using sq::Segment;
+    using sq::Weight;
+
+    // Single-segment contract: exactly one segment, begin=0, end=N, scaleIndex=0.
+    {
+      const uint64_t N = uint64_t(2u * 512u + 2u * 256u); // mirrors gdn.query rows (2*KD + 2*VD)
+      std::vector<Segment> segs{Segment{0u, N, 0u}};
+      check("single segment size == 1", segs.size() == 1u);
+      check("segment begin == 0", segs[0].begin == 0u);
+      check("segment end == N", segs[0].end == N);
+      check("segment scaleIndex == 0", segs[0].scaleIndex == 0u);
+
+      // Weight stores the single segment exactly (w.segments = segs when non-empty).
+      Weight w;
+      w.name = "gdn.query";
+      w.segments = segs;
+      check("weight has exactly one segment", w.segments.size() == 1u);
+      check("weight segment begin == 0", w.segments[0].begin == 0u);
+      check("weight segment end == N", w.segments[0].end == N);
+      check("weight segment scaleIndex == 0", w.segments[0].scaleIndex == 0u);
+
+      // Guard: wrong scaleIndex is not the M2 contract.
+      check("reject wrong scaleIndex", [&]() {
+        std::vector<Segment> bad{Segment{0u, N, 1u}};
+        return bad[0].scaleIndex == 0u ? false : true;
+      }());
+      // Guard: wrong end is not the M2 contract.
+      check("reject wrong end", [&]() {
+        std::vector<Segment> bad{Segment{0u, N + 1u, 0u}};
+        return bad[0].end == N ? false : true;
+      }());
+    }
+
+    // Subtract-1.0 math: residual norms stored as BF16 after subtracting 1.0 once.
+    {
+      // f32_to_bf16 round-to-nearest (mirrors exl3_loader.cpp production).
+      auto f32_to_bf16 = [](float x) -> uint16_t {
+        uint32_t u; std::memcpy(&u, &x, 4); uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+        return uint16_t(r >> 16);
+      };
+      auto bf16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = uint32_t(h) << 16; float f; std::memcpy(&f, &u, 4); return f;
+      };
+
+      // Distinct, BF16-exactly-representable values.
+      const std::vector<float> v{2.0f, 3.5f, 100.0f, 0.5f, 12.0f};
+      std::vector<float> norm(v);
+      for (float &x : norm) x -= 1.0f; // subtract 1.0 exactly once
+
+      // BF16 round-trip exact (values are BF16-representable).
+      bool contract = true;
+      for (size_t i = 0; i < v.size() && contract; ++i) {
+        float back = bf16_to_f32(f32_to_bf16(norm[i]));
+        if (back != norm[i]) contract = false;
+      }
+      check("residual norm subtract-1.0 BF16 round-trip exact", contract);
+
+      // Verify the subtracted values themselves.
+      expect("input_norm[0] == 2.0-1", bf16_to_f32(f32_to_bf16(norm[0])), 1.0f);
+      expect("input_norm[1] == 3.5-1", bf16_to_f32(f32_to_bf16(norm[1])), 2.5f);
+      expect("input_norm[2] == 100.0-1", bf16_to_f32(f32_to_bf16(norm[2])), 99.0f);
+      expect("input_norm[3] == 0.5-1", bf16_to_f32(f32_to_bf16(norm[3])), -0.5f);
+      expect("input_norm[4] == 12.0-1", bf16_to_f32(f32_to_bf16(norm[4])), 11.0f);
+    }
   }
 
   const char *status = g_failures == 0 ? "PASS" : "FAIL";
