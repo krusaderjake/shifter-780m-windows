@@ -1812,6 +1812,15 @@ int main(int argc, char **argv) {
       for (uint32_t j = 0; j < VALUE; ++j)
         reference(l, h, j, TF, initStateF, raw);
 
+    // Upload 128 alternating BF16 normalization weights to l.normW.payload
+    // BEFORE constructing normWvF: even indices 0x3F80 (1.0), odd 0x3F00 (0.5).
+    // The shader reads normWv[j] per column j; the CPU reference consumes the
+    // same actual BF16 words in l.normW.payload (not a hardcoded constant).
+    {
+      uint16_t *uw = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload));
+      for (uint64_t i = 0; i < 128u; ++i)
+        uw[i] = (uint16_t)(i & 1u) ? (uint16_t)0x3F00u : (uint16_t)0x3F80u;
+    }
     // Norm reference weight vector, read from the actual uploaded BF16 words in
     // l.normW (even 0x3F80, odd 0x3F00), not a hardcoded constant.
     std::vector<uint16_t> normWvF((uint64_t)V_HEADS * 128u);
@@ -1827,6 +1836,12 @@ int main(int argc, char **argv) {
           gatevF[(uint64_t(t) * V_HEADS + h) * 128u + j] =
             0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
 
+    // Upload the complete gatevF FP32 vector into l.gate.payload before dispatch.
+    {
+      std::memcpy(reinterpret_cast<char *>(l.gate.payload), gatevF.data(),
+                  sizeof(float) * gatevF.size());
+    }
+
     std::vector<float> expF((uint64_t)nOutF, 0.0f);
     for (uint32_t h = 0; h < V_HEADS; ++h)
       for (uint32_t t = 0; t < TF; ++t)
@@ -1837,20 +1852,41 @@ int main(int argc, char **argv) {
 
     RecSPush rs{};
     rs.qkv = l.qkv.device; rs.ab = l.ab.device; rs.alog = l.alog.device;
-    rs.dtb = l.dtb.device; rs.stateIn = l.stateIn.device; rs.stateOut = l.stateOut.device;
+    rs.dtb = l.dtb.device; rs.stateIn = l.stateIn.device; rs.stateOut = l.stateIn.device;
     rs.out = l.out.device; rs.normW = l.normW.device; rs.gate = l.gate.device;
     rs.qkHeads = QK_HEADS; rs.vHeads = V_HEADS; rs.T = TF; rs.C = C;
     rs.gateStride = GATE_STRIDE; rs.eps = 1e-5f;
 
     // Dispatch gdn_rec_s: one 512-thread workgroup per head (gx = vHeads),
     // specialization {0u}. The fused RMSNorm + SiLU gate is applied in-place to
-    // the raw output (out_ != 0); the recurrent state is written once to stateOut.
+    // the raw output (out_ != 0); the recurrent state is written in-place to
+    // stateIn (single-pass read+write of S on the same buffer); stateIn starts
+    // with the immutable nonzero initial state and is NOT NaN-filled.
+    // Snapshot the six read-only input payloads (qkv, ab, alog, dtb, normW,
+    // gate) and the unused l.stateOut BEFORE the dispatch, to verify exact
+    // preservation after. The in-place l.stateIn is writable (checked numerically
+    // below) so it is not part of the preservation snapshots.
+    std::vector<uint8_t> qkv0((std::size_t)l.qkv.payloadBytes);
+    std::vector<uint8_t> ab0((std::size_t)l.ab.payloadBytes);
+    std::vector<uint8_t> alog0((std::size_t)l.alog.payloadBytes);
+    std::vector<uint8_t> dtb0((std::size_t)l.dtb.payloadBytes);
+    std::vector<uint8_t> nw0((std::size_t)l.normW.payloadBytes);
+    std::vector<uint8_t> gate0((std::size_t)l.gate.payloadBytes);
+    std::vector<uint8_t> so0((std::size_t)l.stateOut.payloadBytes);
+    std::memcpy(qkv0.data(), l.qkv.payload, (std::size_t)l.qkv.payloadBytes);
+    std::memcpy(ab0.data(), l.ab.payload, (std::size_t)l.ab.payloadBytes);
+    std::memcpy(alog0.data(), l.alog.payload, (std::size_t)l.alog.payloadBytes);
+    std::memcpy(dtb0.data(), l.dtb.payload, (std::size_t)l.dtb.payloadBytes);
+    std::memcpy(nw0.data(), l.normW.payload, (std::size_t)l.normW.payloadBytes);
+    std::memcpy(gate0.data(), l.gate.payload, (std::size_t)l.gate.payloadBytes);
+    std::memcpy(so0.data(), l.stateOut.payload, (std::size_t)l.stateOut.payloadBytes);
+
     g.begin();
     g.dispatch(recSPipe, rs, V_HEADS, 1u, 1u);
     g.submit_wait();
 
     auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
-    auto *statep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.stateOut.payload));
+    auto *statep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.stateIn.payload));
 
     uint32_t outNonfinite = 0, outNonmatch = 0; double maxOutErr = 0.0;
     for (uint64_t e = 0; e < nOutF; ++e) {
@@ -1875,20 +1911,48 @@ int main(int argc, char **argv) {
     uint32_t guardCorrupt = 0; uint64_t gChecked = 0;
     {
       uint32_t pC = 0, sC = 0;
+      gChecked += verify_guards(l.qkv, pC, sC);    guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.ab, pC, sC);     guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.alog, pC, sC);   guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.dtb, pC, sC);    guardCorrupt += pC + sC;
       gChecked += verify_guards(l.stateIn, pC, sC); guardCorrupt += pC + sC;
       gChecked += verify_guards(l.stateOut, pC, sC); guardCorrupt += pC + sC;
-      gChecked += verify_guards(l.out, pC, sC); guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.out, pC, sC);    guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.normW, pC, sC);  guardCorrupt += pC + sC;
+      gChecked += verify_guards(l.gate, pC, sC);   guardCorrupt += pC + sC;
     }
+    uint64_t payloadPreserved = 0;
+    if (std::memcmp(l.qkv.payload, qkv0.data(), (std::size_t)l.qkv.payloadBytes) == 0) ++payloadPreserved;
+    if (std::memcmp(l.ab.payload, ab0.data(), (std::size_t)l.ab.payloadBytes) == 0) ++payloadPreserved;
+    if (std::memcmp(l.alog.payload, alog0.data(), (std::size_t)l.alog.payloadBytes) == 0) ++payloadPreserved;
+    if (std::memcmp(l.dtb.payload, dtb0.data(), (std::size_t)l.dtb.payloadBytes) == 0) ++payloadPreserved;
+    if (std::memcmp(l.normW.payload, nw0.data(), (std::size_t)l.normW.payloadBytes) == 0) ++payloadPreserved;
+    if (std::memcmp(l.gate.payload, gate0.data(), (std::size_t)l.gate.payloadBytes) == 0) ++payloadPreserved;
+    bool stateOutUnchanged =
+        (std::memcmp(l.stateOut.payload, so0.data(), (std::size_t)l.stateOut.payloadBytes) == 0);
+    // Elements of the independent expected normalized output that would fail the
+    // existing tolerance if the GPU returned zero: guards against a degenerate
+    // all-zero output being accepted as useful fused-normalization verification.
+    uint32_t wouldFailZero = 0;
+    for (uint64_t e = 0; e < nOutF; ++e)
+      if (!within_tol(0.0, expF[e])) ++wouldFailZero;
     bool f_ok = (outNonfinite == 0) && (outNonmatch == 0) && (stateNonfinite == 0)
-        && (stateNonmatch == 0) && (guardCorrupt == 0);
+        && (stateNonmatch == 0) && (guardCorrupt == 0)
+        && (gChecked == (uint64_t)9u * 2u * guard::GUARD_BYTES)
+        && (payloadPreserved == 6u)
+        && (stateOutUnchanged)
+        && (wouldFailZero > 0);
     std::printf("ornith_gdn_fixtureF [%s]: fused out matched(<=tol)=%llu nonfinite=%u "
         "nonmatch=%u maxOutErr=%g | state matched(<=tol)=%llu nonfinite=%u "
-        "nonmatch=%u maxStateErr=%g | guardCorrupt=%u gChecked=%llu  %s\n",
+        "nonmatch=%u maxStateErr=%g | guardCorrupt=%u gChecked=%llu "
+        "payloadPreserved=%llu stateOutUnchanged=%d wouldFailZero=%llu  %s\n",
         f_ok ? "PASS" : "FAIL", (unsigned long long)(nOutF - outNonmatch - outNonfinite),
         (unsigned)outNonfinite, (unsigned)outNonmatch, maxOutErr,
         (unsigned long long)(nStateF - stateNonmatch - stateNonfinite),
         (unsigned)stateNonfinite, (unsigned)stateNonmatch, maxStateErr,
-        (unsigned)guardCorrupt, (unsigned long long)gChecked, f_ok ? "PASS" : "FAIL");
+        (unsigned)guardCorrupt, (unsigned long long)gChecked,
+        (unsigned long long)payloadPreserved, stateOutUnchanged ? 1 : 0,
+        (unsigned long long)wouldFailZero, f_ok ? "PASS" : "FAIL");
     all_ok &= f_ok;
 
     g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
