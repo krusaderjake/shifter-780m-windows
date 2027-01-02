@@ -171,6 +171,18 @@ struct Layout {
   guard::GuardedBuffer qkv, ab, alog, dtb, stateIn, stateOut, out, normW, gate;
 };
 
+// ---------------------------------------------------------------------------
+// ConvRecLayout: the integrated GDN block buffers. Combines the conv-stage
+// buffers (x, w, ring, y, ringOut) with the rec/norm-stage buffers (ab, alog,
+// dtb, stateIn, stateOut, out, normW, gate). The conv output `y` IS the rec
+// `qkv` buffer (same device address fed to gdn_conv_b then gdn_rec_s4).
+// ---------------------------------------------------------------------------
+struct ConvRecLayout {
+  guard::GuardedBuffer x, w, ring, y, ringOut;   // conv stage
+  guard::GuardedBuffer ab, alog, dtb, stateIn, stateOut, out, normW, gate;  // rec + norm stage
+};
+
+
 static Layout allocate(vk::Gpu &g, uint32_t T) {
   Layout l{};
   l.qkv = guard::make(g, (uint64_t)T * C * 4, "qkv");
@@ -827,6 +839,456 @@ static NormResult run_norm(vk::Gpu &g, const vk::Pipeline &normPipe, uint32_t T,
 }
 
 // ---------------------------------------------------------------------------
+// Fixture E: integrated GDN block numerical test. Extends the verified
+// recurrence/norm harness with the conv stage (src/shaders/gdn_conv_b.comp),
+// verifying the GPU-to-GPU chain gdn_conv_b -> barrier -> gdn_rec_s4 ->
+// (separate submission) gdn_norm_gate on the genuine AMD Radeon 780M against an
+// independent CPU reference. The conv output `y` IS the rec stage's `qkv`
+// buffer: one GPU command record dispatches conv then (after a compute barrier)
+// rec on the SAME device address; a separate submission dispatches norm on the
+// raw recurrence output.
+//
+// Reuses the verified conv-test oracles (silu, decode_w, reference_core,
+// batched_reference) and the rec `reference` + norm `norm_reference`. The CPU
+// reference consumes the SAME effective inputs: conv (batched_reference) ->
+// rec (reference, reading the conv output as qkv) -> norm (norm_reference).
+//
+// Acceptance: abs(got - expected) <= 2e-5 + 2e-4*abs(expected); zero non-finite,
+// zero mismatches, zero guard corruption. The successful test is run in two
+// independent OS processes.
+// ---------------------------------------------------------------------------
+
+// conv-stage geometry (shared with the conv test; C, QK_HEADS are defined above).
+constexpr uint32_t DK_F = 128u;        // dk
+constexpr uint32_t GX_F = 64u;         // workgroups (gx)
+constexpr double EPS_D_F = 1e-6;       // conv eps
+constexpr uint32_t C4_F = (C >> 2);    // C/4 = 2048 (shader: p.C >> 2)
+
+// conv buffer payload sizes (T tokens, xStride per row).
+static uint64_t xBytesF(uint32_t T, uint32_t xStride) { return (uint64_t)T * xStride * 4; }
+static uint64_t yBytesF(uint32_t T) { return (uint64_t)T * C * 4; }
+static uint64_t wBytesF() { return (uint64_t)4 * C * 2; }   // 4*C bf16 words
+static uint64_t ringBytesF() { return (uint64_t)3 * C * 4; } // 3*C FP32
+
+// ConvBatchPush ABI for src/shaders/gdn_conv_b.comp (64 bytes).
+struct ConvBatchPush {
+  uint64_t x, w, ring, y, ringOut;  // 5 * 8 = 40
+  uint32_t C, qkHeads, dk, T, xStride;  // 5 * 4 = 20
+  float eps;                           // 4
+};
+static_assert(sizeof(ConvBatchPush) == 64, "ConvBatchPush ABI must be 64 bytes");
+static_assert(offsetof(ConvBatchPush, x) == 0, "x @0");
+static_assert(offsetof(ConvBatchPush, ring) == 16, "ring @16");
+static_assert(offsetof(ConvBatchPush, y) == 24, "y @24");
+static_assert(offsetof(ConvBatchPush, ringOut) == 32, "ringOut @32");
+static_assert(offsetof(ConvBatchPush, C) == 40, "C @40");
+static_assert(offsetof(ConvBatchPush, dk) == 48, "dk @48");
+static_assert(offsetof(ConvBatchPush, T) == 52, "T @52");
+static_assert(offsetof(ConvBatchPush, xStride) == 56, "xStride @56");
+static_assert(offsetof(ConvBatchPush, eps) == 60, "eps @60");
+
+static double silu_f(double x) { return x / (1.0 + std::exp(-x)); }
+
+static void decode_wf(const uint16_t *w, uint32_t base, float *out) {
+  uint32_t u0 = (uint32_t)(w[base] & 0xFFFFu) | ((uint32_t)(w[base + 1u] & 0xFFFFu) << 16);
+  uint32_t u1 = (uint32_t)(w[base + 2u] & 0xFFFFu) | ((uint32_t)(w[base + 3u] & 0xFFFFu) << 16);
+  out[0] = bf16_to_f((uint16_t)(u0 & 0xFFFFu));
+  out[1] = bf16_to_f((uint16_t)((u0 >> 16) & 0xFFFFu));
+  out[2] = bf16_to_f((uint16_t)(u1 & 0xFFFFu));
+  out[3] = bf16_to_f((uint16_t)((u1 >> 16) & 0xFFFFu));
+}
+
+// Per-token single-token conv oracle (matches src/shaders/gdn_conv_b.comp).
+static void reference_core_f(const float *x, const uint16_t *w, const float *ring_in,
+                             std::vector<float> &ring_out, std::vector<float> &y_out) {
+  const uint64_t nRing = ringBytesF() / 4;
+  const uint64_t nY = (uint64_t)C;   // single token => C channels
+  ring_out.assign(nRing, 0.0f);
+  y_out.assign(nY, 0.0f);
+  const uint64_t C4u = (uint64_t)C4_F;
+  for (uint32_t head = 0; head < GX_F; ++head) {
+    double o[32][4], h0[32][4], h1[32][4], h2[32][4], xc[32][4];
+    for (uint32_t lane = 0; lane < 32u; ++lane) {
+      const uint32_t c4 = head * 32u + lane;
+      const uint64_t c4u = (uint64_t)c4;
+      const float *r0 = ring_in + c4u * 4;
+      const float *r1 = ring_in + (C4u + c4u) * 4;
+      const float *r2 = ring_in + (2u * C4u + c4u) * 4;
+      const float *xcv = x + c4u * 4;
+      for (uint32_t k = 0; k < 4u; ++k) {
+        h0[lane][k] = double(r0[k]);
+        h1[lane][k] = double(r1[k]);
+        h2[lane][k] = double(r2[k]);
+        xc[lane][k] = double(xcv[k]);
+      }
+      float w0v[4], w1v[4], w2v[4], w3v[4];
+      decode_wf(w, (uint32_t)(c4u * 4), w0v);
+      decode_wf(w, (uint32_t)(c4u * 4 + C), w1v);
+      decode_wf(w, (uint32_t)(c4u * 4 + 2u * C), w2v);
+      decode_wf(w, (uint32_t)(c4u * 4 + 3u * C), w3v);
+      for (uint32_t k = 0; k < 4u; ++k) {
+        const double u = w0v[k] * h0[lane][k] + w1v[k] * h1[lane][k]
+            + w2v[k] * h2[lane][k] + w3v[k] * xc[lane][k];
+        o[lane][k] = silu_f(u);
+      }
+    }
+    double sc = 1.0;
+    if ((int)head < 2 * QK_HEADS) {
+      double t = 0.0;
+      for (uint32_t lane = 0; lane < 32u; ++lane)
+        for (uint32_t k = 0; k < 4u; ++k)
+          t += o[lane][k] * o[lane][k];
+      sc = 1.0 / std::sqrt(t + EPS_D_F);
+      if ((int)head < QK_HEADS) sc *= 1.0 / std::sqrt((double)DK_F);
+    }
+    for (uint32_t lane = 0; lane < 32u; ++lane)
+      for (uint32_t k = 0; k < 4u; ++k)
+        o[lane][k] *= sc;
+    for (uint32_t lane = 0; lane < 32u; ++lane) {
+      const uint32_t c4 = head * 32u + lane;
+      const uint64_t c4u = (uint64_t)c4;
+      float *yv = y_out.data() + c4u * 4;
+      for (uint32_t k = 0; k < 4u; ++k) yv[k] = (float)o[lane][k];
+      float *r0 = ring_out.data() + c4u * 4;
+      float *r1 = ring_out.data() + (C4u + c4u) * 4;
+      float *r2 = ring_out.data() + (2u * C4u + c4u) * 4;
+      for (uint32_t k = 0; k < 4u; ++k) {
+        r0[k] = (float)h1[lane][k];
+        r1[k] = (float)h2[lane][k];
+        r2[k] = (float)xc[lane][k];
+      }
+    }
+  }
+}
+
+// T-token batched conv oracle: runs T single-token reference_core calls, each
+// consuming xSequence.data()+t*xStride (first C = conv input; remaining
+// xStride-C = non-participating padding), carrying the ring forward.
+static void batched_reference_f(const float *xSequence, const uint16_t *w,
+                                const std::vector<float> &ring0,
+                                uint32_t T, uint32_t xStride,
+                                std::vector<float> &yOut, std::vector<float> &ringOut) {
+  const uint64_t nRing = ringBytesF() / 4;
+  const uint64_t nC = (uint64_t)C;
+  yOut.resize((uint64_t)T * nC);
+  ringOut.assign(nRing, 0.0f);
+  std::vector<float> state = ring0;
+  std::vector<float> yseg(nC);
+  std::vector<float> ringseg(nRing);
+  for (uint32_t t = 0; t < T; ++t) {
+    const float *x = xSequence + (uint64_t)t * xStride;
+    reference_core_f(x, w, state.data(), ringseg, yseg);
+    std::memcpy(yOut.data() + (uint64_t)t * nC, yseg.data(), (std::size_t)nC * sizeof(float));
+    state = ringseg;
+  }
+  ringOut = state;
+}
+
+// Deterministic input sequence: T tokens of xStride FP32 each; first C = conv
+// input (bounded signed-uniform, distinct per token), remaining xStride-C =
+// distinctive deterministic padding (never read by the kernel). For xStride == C
+// there is no padding.
+static std::vector<float> make_x_sequence_f(uint32_t T, uint32_t xStride) {
+  std::vector<float> seq((uint64_t)T * xStride);
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  const uint64_t nInput = (uint64_t)C;
+  const uint64_t nPad = (uint64_t)xStride - nInput;
+  for (uint32_t i = 0; i < T; ++i) {
+    float *tok = seq.data() + (uint64_t)i * xStride;
+    std::mt19937 tr((uint32_t)(0x11110000u + (uint32_t)i));
+    for (uint64_t j = 0; j < nInput; ++j) tok[j] = 0.2f * (float)uni(tr);
+    for (uint64_t j = 0; j < nPad; ++j) tok[nInput + j] = (float)(i + 1) * 10000.0f + (float)(j % 1000u);
+  }
+  return seq;
+}
+
+// Fill the rec-only buffers (ab, alog, dtb, stateIn) + norm inputs (gate, normW)
+// with the same deterministic fixtures as fill_fixture_c. The qkv buffer is the
+// conv output (NOT filled here): it is set to the batched_reference output.
+static void fill_rec_inputs(const ConvRecLayout &l, uint32_t T, std::vector<float> &initState) {
+  auto *ab = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ab.payload));
+  auto *alog = reinterpret_cast<float *>(reinterpret_cast<char *>(l.alog.payload));
+  auto *dtb = reinterpret_cast<float *>(reinterpret_cast<char *>(l.dtb.payload));
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t h = 0; h < V_HEADS; ++h) {
+      ab[uint64_t(t) * AB_W + h] = 0.2f * (float)(std::sin(0.31 * (int(t) + 1) + 0.17 * (int(h) + 1)));
+      ab[uint64_t(t) * AB_W + V_HEADS + h] = 1.5f * (float)(std::cos(0.23 * (int(t) + 1) + 0.11 * (int(h) + 1)));
+    }
+  for (uint32_t h = 0; h < V_HEADS; ++h) {
+    alog[h] = 0.10f * (float)(std::sin(0.40 * (int(h) + 1) + 0.05));
+    dtb[h] = 0.08f * (float)(std::cos(0.30 * (int(h) + 1) + 0.08));
+  }
+  std::mt19937 rngInit(0x44444444u);
+  const uint64_t stateSize = (uint64_t)V_HEADS * 128u * 128u;
+  for (uint64_t p = 0; p < stateSize; ++p) {
+    float v = uni(rngInit);
+    initState[p] = 0.05f * v;
+  }
+  std::memcpy(reinterpret_cast<char *>(l.stateIn.payload), reinterpret_cast<const float *>(initState.data()),
+              sizeof(float) * stateSize);
+  std::memset(reinterpret_cast<char *>(l.stateOut.payload), 0, sizeof(float) * stateSize);
+  // normW: identity (1.0) packed as BF16 0x3F80.
+  std::memset(reinterpret_cast<char *>(l.normW.payload), 0, (uint64_t)V_HEADS * 128u * 2u);
+  for (uint64_t i = 0; i < (uint64_t)V_HEADS * 128u; ++i)
+    reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.normW.payload))[i] = (uint16_t)0x3F80;
+  // gate: deterministic per (h,j), laid out like out_ (gate[(t*vHeads+h)*128+j]).
+  auto *gatep = reinterpret_cast<float *>(reinterpret_cast<char *>(l.gate.payload));
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t j = 0; j < 128u; ++j)
+        gatep[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
+}
+
+// Fixture E runner: one GPU command record dispatches gdn_conv_b -> barrier ->
+// gdn_rec_s4 (the conv output `y` IS the rec `qkv`); a separate submission
+// dispatches gdn_norm_gate on the raw recurrence output. Returns the acceptance
+// summary across conv output, conv ring, rec raw output, and the norm output.
+struct ConvRecNormResult {
+  uint64_t total, outMatch, ringMatch, rawMatch, normMatch, outNonfinite, ringNonfinite,
+             rawNonfinite, normNonfinite, outNonmatch, ringNonmatch, rawNonmatch, normNonmatch,
+             guardCorrupt, gChecked;
+  double maxErr, maxYErr, maxRingErr, maxRawErr, maxNormErr;
+  bool ok;
+};
+
+static ConvRecNormResult run_conv_rec_norm(vk::Gpu &g, const vk::Pipeline &convPipe,
+                                           const vk::Pipeline &recPipe, const vk::Pipeline &normPipe,
+                                           uint32_t T, uint32_t xStride) {
+  const uint64_t nState = (uint64_t)V_HEADS * 128u * 128u;
+  const uint64_t nOut = (uint64_t)T * V_HEADS * 128u;
+  const uint64_t nRing = ringBytesF() / 4;
+
+  ConvRecLayout l{};
+  l.x = guard::make(g, xBytesF(T, xStride), "x");
+  l.w = guard::make(g, wBytesF(), "w");
+  l.ring = guard::make(g, ringBytesF(), "ring");
+  l.y = guard::make(g, yBytesF(T), "y");   // conv output == rec qkv
+  l.ringOut = guard::make(g, ringBytesF(), "ringOut");
+  l.ab = guard::make(g, (uint64_t)T * AB_W * 4, "ab");
+  l.alog = guard::make(g, (uint64_t)T * 64 * 4, "alog");
+  l.dtb = guard::make(g, (uint64_t)T * 64 * 4, "dtb");
+  l.stateIn = guard::make(g, nState * 4, "stateIn");
+  l.stateOut = guard::make(g, nState * 4, "stateOut");
+  l.out = guard::make(g, nOut * 4, "out");
+  l.normW = guard::make(g, (uint64_t)T * V_HEADS * 128u * 4, "normW");
+  l.gate = guard::make(g, (uint64_t)T * GATE_W * 4, "gate");
+
+  // Fill conv inputs (x, w, ring); clear y (GPU writes it).
+  std::vector<float> xSeq = make_x_sequence_f(T, xStride);
+  std::memset(reinterpret_cast<char *>(l.y.payload), 0, (std::size_t)yBytesF(T));
+  {
+    auto uni = [](std::mt19937 &r) -> float {
+      uint32_t v = r();
+      int32_t i = (int32_t)(v << 8);
+      return (float)i / 2147483648.0f;
+    };
+    auto round_bf16 = [](float f) -> uint16_t {
+      uint32_t bits;
+      std::memcpy(&bits, &f, sizeof(f));
+      return (uint16_t)((bits >> 16) & 0xFFFFu);
+    };
+    std::mt19937 rring(0x22222222u), rw(0x33333333u);
+    for (uint64_t i = 0; i < ringBytesF() / 4; ++i)
+      reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload))[i] = 0.2f * (float)uni(rring);
+    for (uint64_t i = 0; i < wBytesF() / 2; ++i)
+      reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.w.payload))[i] = round_bf16(0.15f * (float)uni(rw));
+  }
+  std::memcpy(l.x.payload, xSeq.data(), (std::size_t)xBytesF(T, xStride));
+
+  // Expected conv output (batched_reference) computed BEFORE the GPU dispatch.
+  std::vector<float> yRef, ringRef;
+  const uint64_t nRingF = ringBytesF() / 4;
+  std::vector<float> ringInit(nRingF);
+  std::memcpy(ringInit.data(), reinterpret_cast<char *>(l.ring.payload), (std::size_t)nRingF * sizeof(float));
+  batched_reference_f(xSeq.data(), reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload)),
+                      ringInit, T, xStride, yRef, ringRef);
+
+  // Rec-only inputs (ab/alog/dtb/stateIn) + norm inputs (gate/normW).
+  std::vector<float> initState(nState);
+  std::memset(initState.data(), 0, sizeof(float) * initState.size());
+  fill_rec_inputs(l, T, initState);
+
+  // Set the conv output into the qkv buffer (the CPU `reference` reads it as qkv).
+  std::memcpy(l.y.payload, yRef.data(), (std::size_t)yBytesF(T));
+
+  // Independent CPU recurrence reference (computed BEFORE the GPU dispatch, from
+  // the immutable initial state + the actual uploaded conv output used as qkv).
+  RecRef raw;
+  raw.final_out.resize(nOut);
+  raw.final_state.resize(nState);
+  std::memset(raw.final_out.data(), 0, sizeof(float) * raw.final_out.size());
+  std::memset(raw.final_state.data(), 0, sizeof(float) * raw.final_state.size());
+  {
+    Layout refLayout;
+    refLayout.qkv.payload = l.y.payload;   // qkv = conv output
+    refLayout.ab = l.ab;
+    refLayout.alog = l.alog;
+    refLayout.dtb = l.dtb;
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t j = 0; j < VALUE; ++j)
+        reference(refLayout, h, j, T, initState, raw);
+  }
+
+  // Independent CPU norm reference against the captured raw recurrence output.
+  std::vector<uint16_t> normWv((uint64_t)V_HEADS * 128u, (uint16_t)0x3F80);
+  std::vector<float> exp((uint64_t)nOut, 0.0f);
+
+  // Build the norm gate vector explicitly (laid out like out_).
+  std::vector<float> gatev((uint64_t)T * V_HEADS * 128u);
+  for (uint32_t t = 0; t < T; ++t)
+    for (uint32_t h = 0; h < V_HEADS; ++h)
+      for (uint32_t j = 0; j < 128u; ++j)
+        gatev[(uint64_t(t) * V_HEADS + h) * 128u + j] = 0.3f * (float)std::sin(0.17 * (int(h + 1) + 1) + 0.13 * (int(j + 1)));
+  // Recompute the norm reference now that gatev exists.
+  for (uint32_t h = 0; h < V_HEADS; ++h)
+    for (uint32_t t = 0; t < T; ++t)
+      norm_reference(raw.final_out, h, t, T, normWv, gatev, exp, NormErrMode::None, 1e-5f);
+
+  // GPU command record 1: gdn_conv_b -> barrier -> gdn_rec_s4 (qkv == conv y).
+  ConvBatchPush cp{};
+  cp.x = l.x.device; cp.w = l.w.device; cp.ring = l.ring.device;
+  cp.y = l.y.device; cp.ringOut = l.ringOut.device;
+  cp.C = C; cp.qkHeads = QK_HEADS; cp.dk = DK_F; cp.T = T; cp.xStride = xStride;
+  cp.eps = (float)EPS_D_F;
+  RecSPush rs{};
+  rs.qkv = l.y.device; rs.ab = l.ab.device; rs.alog = l.alog.device;
+  rs.dtb = l.dtb.device; rs.stateIn = l.stateIn.device; rs.stateOut = l.stateOut.device;
+  rs.out = l.out.device; rs.normW = l.normW.device; rs.gate = l.gate.device;
+  rs.qkHeads = QK_HEADS; rs.vHeads = V_HEADS; rs.T = T; rs.C = C;
+  rs.gateStride = GATE_STRIDE; rs.eps = 0.0f;
+  g.begin();
+  g.dispatch(convPipe, cp, GX_F, 1u, 1u);   // writes l.y (conv output) + l.ringOut
+  g.barrier();                               // conv write visible to rec read
+  g.dispatch(recPipe, rs, GDN_SPL_DISPATCH, 1u);  // reads qkv == l.y -> l.out + l.stateOut
+  g.submit_wait();                           // ONE submission (one GPU command record)
+
+  // Snapshot the raw recurrence output BEFORE the norm dispatch (in-place overwrite).
+  std::vector<float> rawBefore(nOut);
+  std::memcpy(rawBefore.data(), reinterpret_cast<char *>(l.out.payload), sizeof(float) * nOut);
+
+  // GPU command record 2 (separate submission): gdn_norm_gate on the raw output.
+  NormPush np{};
+  np.qkv = l.y.device; np.ab = l.ab.device; np.alog = l.alog.device;
+  np.dtb = l.dtb.device; np.stateIn = l.stateIn.device; np.stateOut = l.stateOut.device;
+  np.out_ = l.out.device; np.normW = l.normW.device; np.gate = l.gate.device;
+  np.qkHeads = QK_HEADS; np.vHeads = V_HEADS; np.T = T; np.C = C;
+  np.gateStride = GATE_STRIDE; np.eps = 1e-5f;
+  g.begin();
+  g.dispatch(normPipe, np, V_HEADS, T, 1u);
+  g.submit_wait();                            // SEPARATE submission
+
+  // Acceptance over all four stages + guard integrity.
+  ConvRecNormResult r{};
+  r.total = nOut + nRing + nOut;  // conv out + ring + norm out (rec raw re-checked)
+  r.outMatch = r.ringMatch = r.rawMatch = r.normMatch = 0;
+  r.outNonfinite = r.ringNonfinite = r.rawNonfinite = r.normNonfinite = 0;
+  r.outNonmatch = r.ringNonmatch = r.rawNonmatch = r.normNonmatch = 0;
+  r.guardCorrupt = 0; r.gChecked = 0;
+  r.maxErr = r.maxYErr = r.maxRingErr = r.maxRawErr = r.maxNormErr = 0.0;
+
+  // conv output: l.y vs yRef (tolerance).
+  {
+    auto *yp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.y.payload));
+    for (uint64_t e = 0; e < (uint64_t)T * C; ++e) {
+      double got = yp[e], expv = yRef[e];
+      if (!std::isfinite(got)) { ++r.outNonfinite; }
+      else {
+        double d = std::abs(got - expv);
+        if (d > r.maxErr) r.maxErr = d;
+        if (d > r.maxYErr) r.maxYErr = d;
+        if (!within_tol(got, expv)) ++r.outNonmatch; else ++r.outMatch;
+      }
+    }
+  }
+  // conv ring: l.ringOut vs ringRef (bit-for-bit exact).
+  {
+    auto *ringOutp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ringOut.payload));
+    if (0 == std::memcmp(ringOutp, ringRef.data(), (std::size_t)nRing * sizeof(float)))
+      r.ringMatch = (uint64_t)nRing;
+    else {
+      r.ringNonmatch = (uint64_t)nRing;
+      for (uint64_t e = 0; e < nRing; ++e) {
+        double got = ringOutp[e];
+        if (!std::isfinite(got)) { ++r.ringNonfinite; }
+        else {
+          double expv = ringRef[e];
+          double d = std::abs(got - expv);
+          if (d > r.maxRingErr) r.maxRingErr = d;
+        }
+      }
+    }
+  }
+  // rec raw output: rawBefore vs raw.final_out (tolerance).
+  {
+    for (uint64_t e = 0; e < nOut; ++e) {
+      double got = rawBefore[e], expv = raw.final_out[e];
+      if (!std::isfinite(got)) { ++r.rawNonfinite; }
+      else {
+        double d = std::abs(got - expv);
+        if (d > r.maxRawErr) r.maxRawErr = d;
+        if (!within_tol(got, expv)) ++r.rawNonmatch; else ++r.rawMatch;
+      }
+    }
+  }
+  // norm output: l.out vs exp (tolerance).
+  {
+    auto *outp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.out.payload));
+    for (uint64_t e = 0; e < nOut; ++e) {
+      double got = outp[e], expv = exp[e];
+      if (!std::isfinite(got)) { ++r.normNonfinite; }
+      else {
+        double d = std::abs(got - expv);
+        if (d > r.maxNormErr) r.maxNormErr = d;
+        if (!within_tol(got, expv)) ++r.normNonmatch; else ++r.normMatch;
+      }
+    }
+  }
+  // Guards on every buffer touched across the chain.
+  {
+    uint32_t pC = 0, sC = 0;
+    r.gChecked += verify_guards(l.x, pC, sC);    r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.w, pC, sC);    r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.ring, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.y, pC, sC);    r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.ringOut, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.stateIn, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.stateOut, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.out, pC, sC);  r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.normW, pC, sC); r.guardCorrupt += pC + sC;
+    r.gChecked += verify_guards(l.gate, pC, sC);  r.guardCorrupt += pC + sC;
+  }
+  r.ok = (r.outNonfinite == 0) && (r.outNonmatch == 0) && (r.ringNonmatch == 0)
+      && (r.rawNonfinite == 0) && (r.rawNonmatch == 0) &&
+      (r.normNonfinite == 0) && (r.normNonmatch == 0) && (r.guardCorrupt == 0);
+
+  std::printf("ornith_gdn_fixtureE [%s]: conv out matched(<=tol)=%llu nonfinite=%u "
+      "nonmatch=%u maxYErr=%g | conv ring matched(bit-for-bit)=%llu nonfinite=%u "
+      "maxRingErr=%g | rec raw matched(<=tol)=%llu nonfinite=%u nonmatch=%u "
+      "maxRawErr=%g | norm matched(<=tol)=%llu nonfinite=%u nonmatch=%u "
+      "maxNormErr=%g | guardCorrupt=%u gChecked=%llu  %s\n",
+      r.ok ? "PASS" : "FAIL", (unsigned long long)r.outMatch, r.outNonfinite, r.outNonmatch, r.maxYErr,
+      (unsigned long long)r.ringMatch, r.ringNonfinite, r.maxRingErr,
+      (unsigned long long)r.rawMatch, r.rawNonfinite, r.rawNonmatch, r.maxRawErr,
+      (unsigned long long)r.normMatch, r.normNonfinite, r.normNonmatch, r.maxNormErr,
+      r.guardCorrupt, (unsigned long long)r.gChecked, r.ok ? "PASS" : "FAIL");
+
+  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base); g.free(l.y.base);
+  g.free(l.ringOut.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
+  g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base);
+  g.free(l.normW.base); g.free(l.gate.base);
+  return r;
+}
+
+// ---------------------------------------------------------------------------
 // main (continued): build the norm pipeline, then run D1 (standalone) and D2
 // (integrated) alongside the recurrence fixtures. The successful test is run in
 // two independent OS processes (invoked separately); this single binary runs one
@@ -875,6 +1337,14 @@ int main(int argc, char **argv) {
   const auto normPipe = g.pipeline(spvDir / "gdn_norm_gate.spv", sizeof(NormPush), normSpec);
   if (normPipe.pipeline == VK_NULL_HANDLE) {
     std::fprintf(stderr, "ornith_gdn_norm: ERROR: norm pipeline creation failed\n");
+    return 2;
+  }
+
+  // conv pipeline {} (no specialization for gdn_conv_b); pushBytes = sizeof(ConvBatchPush) = 64.
+  const std::vector<uint32_t> convSpec{};
+  const auto convPipe = g.pipeline(spvDir / "gdn_conv_b.spv", sizeof(ConvBatchPush), convSpec);
+  if (convPipe.pipeline == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "ornith_gdn_recurrence: ERROR: conv pipeline creation failed\n");
     return 2;
   }
 
@@ -1181,6 +1651,19 @@ int main(int argc, char **argv) {
 
     g.free(l.qkv.base); g.free(l.ab.base); g.free(l.alog.base); g.free(l.dtb.base);
     g.free(l.stateIn.base); g.free(l.stateOut.base); g.free(l.out.base); g.free(l.normW.base); g.free(l.gate.base);
+  }
+
+  // ===========================================================================
+  // Fixture E: integrated GDN block numerical test. One GPU command record
+  // dispatches gdn_conv_b -> compute barrier -> gdn_rec_s4 (the conv output `y`
+  // IS the rec `qkv` buffer, same device address fed to both); a separate
+  // submission dispatches gdn_norm_gate on the raw recurrence output. T=4.
+  // ===========================================================================
+  {
+    const uint32_t TE = 4u;
+    const uint32_t xStrideE = C;   // xStride == C => no padding
+    ConvRecNormResult re = run_conv_rec_norm(g, convPipe, recPipe, normPipe, TE, xStrideE);
+    all_ok &= re.ok;
   }
 
   // -----------------------------------------------------------------------
