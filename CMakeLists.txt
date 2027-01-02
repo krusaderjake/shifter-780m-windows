@@ -180,6 +180,11 @@ add_executable(kv_layout_test tests/kv_layout_test.cpp)
 # fa_route_test: self-contained deterministic FA prefill routing decision test.
 add_executable(fa_route_test tests/fa_route_test.cpp)
 target_include_directories(fa_route_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# ornith_gdn_packing_test: self-contained numerical GDN dense-tensor packing test
+# of the SAME header-only transforms the production loader calls
+# (transpose_convolution, swap_alpha_beta, a_log_transform). No link dependency.
+add_executable(ornith_gdn_packing_test tests/ornith_gdn_packing_test.cpp)
+target_include_directories(ornith_gdn_packing_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # fa_route_probe: capability-aware FA prefill routing probe on the physical 780M
 # (Phase 3B.4D.2A). Reflects shaderSharedMemory via vk::Gpu, decides fa_route,
 # then creates the selected low-memory dense pipeline on the genuine device.

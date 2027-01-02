@@ -8,6 +8,7 @@
 #include "checkpoint.hpp"
 #include "ggml_ref.hpp"
 #include "ornith_tensor_mapping.hpp" // ornith::register_expert (metadata-only expert gate)
+#include "ornith_gdn_packing.hpp" // ornith::transpose_convolution / swap_alpha_beta / a_log_transform (GDN packing)
 #include "mapped_file.hpp" // eng::MappedFile (cross-platform mmap helper)
 
 #include <nlohmann/json.hpp>
@@ -1895,12 +1896,6 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       w.core = name;
       weights_[name] = std::move(w);
     };
-    auto transpose4 = [](const std::vector<float> &raw, uint32_t C) { // [C][4] -> [4][C]
-      std::vector<float> t(4u * C);
-      for (uint32_t c = 0; c < C; ++c)
-        for (uint32_t j = 0; j < 4u; ++j) t[size_t(j) * C + c] = raw[size_t(c) * 4u + j];
-      return t;
-    };
 
     // One trunk-style layer: HC mixers, router + shared expert, optional PLE, GDN or full attention.
     // The MTP layer keeps its attention as INT8 (as the EXL3 MTP loader) instead of the decode SQ copy.
@@ -1937,7 +1932,7 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         reg_vec(sp + "ple.norm_key", f32(g + "ple_norm_key.weight", 1, HCD), 1, HCD, false);
         reg_vec(sp + "ple.norm_query", f32(g + "ple_norm_query.weight", 1, HCD), 1, HCD, false);
         reg_vec(sp + "ple.norm_conv", f32(g + "ple_norm_conv.weight", 1, HCD), 1, HCD, false);
-        reg_vec(sp + "ple.conv1d", transpose4(f32(g + "ple_conv1d.weight", HCD, 4), HCD), 4u, HCD, false);
+        reg_vec(sp + "ple.conv1d", ornith::transpose_convolution(f32(g + "ple_conv1d.weight", HCD, 4), HCD), 4u, HCD, false);
       }
       if (!fullAttn) {
         // GDN: llama.cpp already put the V heads in tiled order (= shifter's perm32).
@@ -1948,18 +1943,12 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
         auto wo = f32(g + "ssm_out.weight", H, VD);
         reg_dense(sp + "gdn.output", wo.data(), H, VD);
         auto ba = f32(g + "ssm_beta_alpha.weight", 2u * VH, H); // [beta | alpha]; shifter wants [alpha | beta]
-        std::vector<float> ab(ba.size());
-        std::memcpy(ab.data(), &ba[size_t(VH) * H], size_t(VH) * H * 4);
-        std::memcpy(&ab[size_t(VH) * H], ba.data(), size_t(VH) * H * 4);
-        reg_vec(sp + "gdn.a_projection", ab, 2u * VH, H, true);
+        reg_vec(sp + "gdn.a_projection", ornith::swap_alpha_beta(ba, VH, H), 2u * VH, H, true);
         auto a = f32(g + "ssm_a", 1, VH); // -exp(A_log)
-        for (float &x : a) {
-          if (!(x < 0.0f)) throw Error("GGUF " + g + "ssm_a: expected -exp(A_log) < 0");
-          x = std::log(-x);
-        }
+        ornith::a_log_transform(a);
         reg_vec(sp + "gdn.a_log", a, 1u, VH, false);
         reg_vec(sp + "gdn.dt_bias", f32(g + "ssm_dt.bias", 1, VH), 1u, VH, false);
-        reg_vec(sp + "gdn.convolution", transpose4(f32(g + "ssm_conv1d.weight", 2u * KD + VD, 4), 2u * KD + VD), 4u,
+        reg_vec(sp + "gdn.convolution", ornith::transpose_convolution(f32(g + "ssm_conv1d.weight", 2u * KD + VD, 4), 2u * KD + VD), 4u,
                 2u * KD + VD, true);
         reg_vec(sp + "gdn.norm", f32(g + "ssm_norm.weight", 1, k.linValueDim), 1u, k.linValueDim, true);
       } else {
