@@ -165,6 +165,71 @@ static Layout allocate(vk::Gpu &g) {
 // uvec2 (8 bytes / 4 BF16 words) decodes to (low16(s.x), high16(s.x),
 // low16(s.y), high16(s.y)); the four BF16 words at [b, b+4) are (d0,d1,d2,d3).
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// FP16 round-to-nearest-even (proven utility from ornith_fa_production_test).
+// Anchors: 0->0x0000, 1->0x3C00, -1->0xBC00, 0.5->0x3800, 2->0x4000,
+// 65504->0x7BFF. Distinct from BF16 (1.0->0x3F80); never reuse the BF16
+// decoder for FP16 activations.
+// ---------------------------------------------------------------------------
+static uint16_t f32_to_f16(float f) {
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = int32_t((x >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x7FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return uint16_t(sign);
+    mant |= 0x800000u;
+    int shift = 14 - exp;
+    uint32_t half = mant >> shift;
+    uint32_t rem = mant & ((1u << shift) - 1u);
+    uint32_t mid = 1u << (shift - 1);
+    if (rem > mid || (rem == mid && (half & 1u))) ++half;
+    return uint16_t(sign | half);
+  }
+  if (exp >= 31) return uint16_t(sign | 0x7C00u);
+  uint32_t roundBit = (mant >> 12) & 1u;
+  uint32_t rest = mant & 0xFFFu;
+  uint32_t h = sign | (uint32_t(exp) << 10) | (mant >> 13);
+  if (roundBit && (rest != 0 || (h & 1u))) ++h;
+  return uint16_t(h);
+}
+static float f16_to_f32(uint16_t h) {
+  uint32_t sign = uint32_t(h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t out;
+  if (exp == 0) {
+    if (mant == 0) out = sign;
+    else {
+      float f = std::ldexp(float(mant), -24);
+      return (h & 0x8000u) ? -f : f;
+    }
+  } else if (exp == 31) {
+    out = sign | 0x7F800000u | (mant << 13);
+  } else {
+    out = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &out, 4);
+  return f;
+}
+
+// Sign-aware ULP key for FP16: monotonic across the full range, with +0 and
+// -0 mapped to the same key (numerically equivalent). Distance between two
+// FP16 words = |key(a) - key(b)|.
+static int64_t fp16_key(uint16_t h) {
+  uint32_t m = uint32_t(h) & 0x7FFFu;
+  if (m == 0) return 0;  // +/- 0
+  if (h & 0x8000u) return -(int64_t)(m + 1);
+  return (int64_t)m;
+}
+static uint64_t fp16_ulp_diff(uint16_t a, uint16_t b) {
+  int64_t da = fp16_key(a), db = fp16_key(b);
+  int64_t d = da - db;
+  return (uint64_t)(d < 0 ? -d : d);
+}
+
 static float bf16_to_f(uint16_t w) {
   uint32_t bits = (uint32_t)(w & 0xFFFFu) << 16;
   float f;
@@ -846,9 +911,193 @@ static BatchResult run_batched(vk::Gpu &g, const vk::Pipeline &bPipe,
 }
 
 // ---------------------------------------------------------------------------
-// main: enumerate 780M, build gdn_conv + gdn_conv_b pipelines, run Conv A,
-// Conv B, Conv C1, Conv C2, verify, exit 0/1.
+// Conv C3 / C4: batched GDN convolution in FP16 (src/shaders/gdn_conv_b.comp
+// with IN_FP16/OUT_FP16 specialization). One dispatch of T tokens; ringOut
+// written by the last wave either in-place (ringOut==0, C3) or to a separate
+// buffer (ringOut!=0, C4). x and y are FP16 (xStride and C FP16 words per
+// row); ring stays FP32; weights stay BF16. Dispatch spec {1u,1u}. CPU
+// reference consumes the FP16-rounded inputs (decoded to FP32) and rounds the
+// expected output to FP16 before the bit-for-bit ring comparison.
 // ---------------------------------------------------------------------------
+struct Fp16BatchLayout {
+  guard::GuardedBuffer x, w, ring, y;
+  guard::GuardedBuffer ringOut;   // valid only when haveRingOut
+  bool haveRingOut;
+};
+
+static uint64_t fp16_bxBytes(uint32_t T, uint32_t xStride) { return (uint64_t)T * xStride * 2; }
+static uint64_t fp16_byBytes(uint32_t T) { return (uint64_t)T * C * 2; }
+
+static Fp16BatchLayout fp16_allocate(vk::Gpu &g, uint32_t T, uint32_t xStride, bool haveRingOut) {
+  Fp16BatchLayout l{};
+  l.haveRingOut = haveRingOut;
+  l.x = guard::make(g, fp16_bxBytes(T, xStride), "x");
+  l.w = guard::make(g, wBytes(), "w");
+  l.ring = guard::make(g, ringBytes(), "ring");
+  l.y = guard::make(g, fp16_byBytes(T), "y");
+  if (haveRingOut)
+    l.ringOut = guard::make(g, ringBytes(), "ringOut");
+  return l;
+}
+
+// Signed-uniform FP16 generator; deterministic padding = 1.0 (never read by
+// the kernel, which only reads the first C FP16 words per row).
+static std::vector<uint16_t> make_x_sequence_n_f16(uint32_t T, uint32_t xStride) {
+  std::vector<uint16_t> seq((uint64_t)T * xStride);
+  auto uni_f16 = [](std::mt19937 &r) -> uint16_t {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    float f = (float)i / 2147483648.0f;
+    return f32_to_f16(f);
+  };
+  const uint64_t nInput = (uint64_t)C;
+  const uint64_t nPad = (uint64_t)xStride - nInput;
+  for (uint32_t i = 0; i < T; ++i) {
+    uint16_t *tok = seq.data() + (uint64_t)i * xStride;
+    std::mt19937 tr((uint32_t)(0x11110000u + (uint32_t)i));
+    for (uint64_t j = 0; j < nInput; ++j) tok[j] = uni_f16(tr);
+    for (uint64_t j = 0; j < nPad; ++j) tok[nInput + j] = 0x3C00u;  // padding = 1.0
+  }
+  return seq;
+}
+
+static void fp16_fill(Fp16BatchLayout &l, const std::vector<uint16_t> &xSeqF16,
+                      uint32_t T, uint32_t xStride) {
+  auto *xF16 = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.x.payload));
+  auto *ring = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload));
+  auto *w = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.w.payload));
+  std::memset(reinterpret_cast<char *>(l.y.payload), 0, (std::size_t)fp16_byBytes(T));
+
+  auto round_bf16 = [](float f) -> uint16_t {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(f));
+    return (uint16_t)((bits >> 16) & 0xFFFFu);
+  };
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  std::mt19937 rring(0x22222222u), rw(0x33333333u);
+  for (uint64_t i = 0; i < ringBytes() / 4; ++i) ring[i] = 0.2f * (float)uni(rring);
+  for (uint64_t i = 0; i < wBytes() / 2; ++i) {
+    float fv = 0.15f * (float)uni(rw);
+    w[i] = round_bf16(fv);
+  }
+  std::memcpy(l.x.payload, xSeqF16.data(), (std::size_t)fp16_bxBytes(T, xStride));
+}
+
+struct Fp16BatchResult {
+  uint64_t total, out, ring, outMatch, outNonfinite, outNonmatch,
+           ringMatch, ringNonmatch, ringCorrupt,
+           xPreserved, wPreserved, ringInPreserved, guardCorrupt;
+  double maxYErr, maxRingErr, maxErr;
+};
+
+// inPlace==true => ringOut push is 0 (in-place ring update, C3);
+// inPlace==false => a separate valid ringOut buffer is allocated (C4). The
+// CPU reference decodes the FP16 inputs to FP32, runs the sequential batched
+// oracle, and rounds the expected output to FP16 before dispatch.
+static Fp16BatchResult run_batched_fp16(vk::Gpu &g, const vk::Pipeline &bPipeFp16,
+                                uint32_t T, uint32_t xStride, bool inPlace,
+                                const std::vector<float> &ring0) {
+  Fp16BatchLayout l = fp16_allocate(g, T, xStride, !inPlace);
+  std::vector<uint16_t> xSeqF16 = make_x_sequence_n_f16(T, xStride);
+  fp16_fill(l, xSeqF16, T, xStride);
+
+  // Snapshot w + ring BEFORE any GPU dispatch (read-only inputs). ring is
+  // preserved bit-for-bit only when ringOut != 0 (separate buffer).
+  std::vector<uint16_t> wSnapshot((std::size_t)(wBytes() / 2));
+  std::memcpy(wSnapshot.data(), l.w.payload, (std::size_t)wBytes());
+  const uint64_t nRing = ringBytes() / 4;
+  std::vector<float> ringSnapshot(nRing);
+  std::memcpy(ringSnapshot.data(), l.ring.payload, (std::size_t)(nRing * sizeof(float)));
+
+  // CPU reference: decode FP16 inputs to FP32, run sequential oracle, round
+  // expected output to FP16 (sign-aware) before dispatch.
+  std::vector<float> xF32((uint64_t)T * xStride);
+  for (uint64_t e = 0; e < (uint64_t)T * xStride; ++e)
+    xF32[e] = f16_to_f32(xSeqF16[e]);
+  std::vector<float> yRef, ringRef;
+  batched_reference(xF32.data(), reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload)),
+                    ring0, T, xStride, yRef, ringRef);
+
+  ConvBatchPush p{};
+  p.x = l.x.device;
+  p.w = l.w.device;
+  p.ring = l.ring.device;
+  p.y = l.y.device;
+  p.ringOut = inPlace ? 0u : l.ringOut.device;
+  p.C = C;
+  p.qkHeads = QK_HEADS;
+  p.dk = DK;
+  p.T = T;
+  p.xStride = xStride;
+  p.eps = (float)EPS_D;
+
+  g.begin();
+  g.dispatch(bPipeFp16, p, GX, 1u, 1u);
+  g.submit_wait();
+
+  auto *yp = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.y.payload));
+  const uint64_t nOut = (uint64_t)T * C;
+
+  uint32_t guardCorrupt = 0, pC = 0, sC = 0;
+  verify_guards(l.x, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.w, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.ring, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.y, pC, sC); guardCorrupt += pC + sC;
+  if (l.haveRingOut) verify_guards(l.ringOut, pC, sC); guardCorrupt += pC + sC;
+
+  Fp16BatchResult r{};
+  r.total = (uint64_t)(nOut + nRing);
+  r.out = r.ring = r.outMatch = r.outNonfinite = r.outNonmatch = 0;
+  r.ringMatch = r.ringNonmatch = r.ringCorrupt = 0;
+  r.xPreserved = r.wPreserved = r.ringInPreserved = 0;
+  r.maxYErr = r.maxRingErr = r.maxErr = 0.0;
+
+  if (0 == std::memcmp(l.x.payload, xSeqF16.data(), (std::size_t)fp16_bxBytes(T, xStride)))
+    ++r.xPreserved;
+  if (0 == std::memcmp(l.w.payload, wSnapshot.data(), (std::size_t)wBytes()))
+    ++r.wPreserved;
+  if (inPlace) {
+    // In-place ring update: the ring holds the final ring state (matches ringRef).
+  } else if (0 == std::memcmp(l.ring.payload, ringSnapshot.data(), (std::size_t)(nRing * sizeof(float))))
+    ++r.ringInPreserved;
+
+  // Output: GPU FP16 vs CPU reference rounded to FP16, within 1 FP16 ULP.
+  for (uint64_t e = 0; e < nOut; ++e) {
+    uint16_t got = yp[e];
+    uint16_t exp = f32_to_f16(yRef[e]);
+    if (!isfinite(f16_to_f32(got))) {
+      ++r.outNonfinite;
+    } else if (fp16_ulp_diff(got, exp) > 1u) {
+      ++r.outNonmatch;
+    } else {
+      ++r.outMatch;
+    }
+  }
+
+  // Ring: bit-for-bit FP32. ringOut==0 => in-place ring buffer; else ringOut buffer.
+  const float *ringFinal = inPlace ? reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload))
+                                   : reinterpret_cast<float *>(reinterpret_cast<char *>(l.ringOut.payload));
+  if (0 == std::memcmp(ringFinal, ringRef.data(), (std::size_t)(nRing * sizeof(float)))) {
+    r.ringMatch = (uint64_t)nRing;
+  } else {
+    r.ringNonmatch = (uint64_t)nRing;
+  }
+
+  r.guardCorrupt = guardCorrupt;
+  std::printf("ornith_gdn_conv[C%d fp16]: out=%llu ring=%llu outMatch=%llu outNonfinite=%llu "
+              "outNonmatch=%llu ringMatch=%llu ringNonmatch=%llu ringCorrupt=%llu "
+              "xPreserved=%llu wPreserved=%llu ringInPreserved=%llu guardCorrupt=%llu\n",
+              T, (unsigned long long)nOut, (unsigned long long)nRing, r.outMatch, r.outNonfinite,
+              r.outNonmatch, r.ringMatch, r.ringNonmatch, r.ringCorrupt, r.xPreserved, r.wPreserved,
+              r.ringInPreserved, (unsigned long long)guardCorrupt);
+  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base); g.free(l.y.base);
+  if (l.haveRingOut) g.free(l.ringOut.base);
+  return r;
+}
 
 
 int main(int argc, char **argv) {
@@ -891,6 +1140,13 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ornith_gdn_conv: ERROR: gdn_conv_b pipeline creation failed\n");
     return 2;
   }
+  // FP16 specialization of gdn_conv_b: spec {1u,1u} => IN_FP16/OUT_FP16.
+  const std::vector<uint32_t> specFp16{1u, 1u};
+  const auto bPipeFp16 = g.pipeline(spvDir / "gdn_conv_b.spv", sizeof(ConvBatchPush), specFp16);
+  if (bPipeFp16.pipeline == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "ornith_gdn_conv: ERROR: gdn_conv_b fp16 pipeline creation failed\n");
+    return 2;
+  }
 
   // Initial ring (random signed-uniform, same fixture as Conv B). Carried
   // forward by the sequential oracle and used as the batched shader's history.
@@ -927,11 +1183,23 @@ int main(int argc, char **argv) {
   bool okC2 = (rC2.guardCorrupt == 0) && (rC2.outNonfinite == 0) && (rC2.outNonmatch == 0) &&
               (rC2.ringNonmatch == 0) && (rC2.xPreserved == 1) && (rC2.wPreserved == 1) &&
               (rC2.ringInPreserved == 1);
+  // Conv C3: T=5, xStride=8192=C, ringOut=0 (in-place ring update), FP16.
+  Fp16BatchResult rC3 = run_batched_fp16(g, bPipeFp16, 5u, 8192u, true, ring0);
+  bool okC3 = (rC3.guardCorrupt == 0) && (rC3.outNonfinite == 0) && (rC3.outNonmatch == 0) &&
+              (rC3.ringMatch == (uint64_t)3 * C) && (rC3.xPreserved == 1) &&
+              (rC3.wPreserved == 1) && (rC3.ringCorrupt == 0);
+  // Conv C4: T=17, xStride=12288, ringOut=valid separate buffer, FP16.
+  Fp16BatchResult rC4 = run_batched_fp16(g, bPipeFp16, 17u, 12288u, false, ring0);
+  bool okC4 = (rC4.guardCorrupt == 0) && (rC4.outNonfinite == 0) && (rC4.outNonmatch == 0) &&
+              (rC4.ringMatch == (uint64_t)3 * C) && (rC4.xPreserved == 1) &&
+              (rC4.wPreserved == 1) && (rC4.ringInPreserved == 1) && (rC4.ringCorrupt == 0);
+  std::printf("ornith_gdn_conv: Conv C3 %s  Conv C4 %s\n",
+  okC3 ? "PASS" : "FAIL", okC4 ? "PASS" : "FAIL");
 
   std::printf("ornith_gdn_conv: Conv A %s  Conv B %s  Conv C1 %s  Conv C2 %s\n",
               okA ? "PASS" : "FAIL", okB ? "PASS" : "FAIL",
               okC1 ? "PASS" : "FAIL", okC2 ? "PASS" : "FAIL");
   std::printf("ornith_gdn_conv: %s\n",
-              (okA && okB && okC1 && okC2) ? "PASS" : "FAIL");
-  return (okA && okB && okC1 && okC2) ? 0 : 1;
+              (okA && okB && okC1 && okC2 && okC3 && okC4) ? "PASS" : "FAIL");
+  return (okA && okB && okC1 && okC2 && okC3 && okC4) ? 0 : 1;
 }

@@ -1047,3 +1047,34 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Build.** `Launch-VsDevShell.ps1 -Arch amd64` + `cmake --build build --config Release --target ornith_gdn_conv_test` → EXIT=0. `sequence_reference` is now pointer-based (`const float *xSequence`, body uses `xSequence + i*C`); `make_x_sequence` helper added; `SeqResult` gained `xPreserved`/`wPreserved`; `main` okB gate now requires `xPreserved == 5 && wPreserved == 5`.
 - **SPIR-V validation.** genuine `spirv-val.exe --target-env vulkan1.3 build\spv\gdn_conv.spv` → exit 0.
 - **Git.** branch `windows-port`, HEAD `74cfecf`, in sync with `origin/windows-port` (verified equal). Commit **only** `tests/ornith_gdn_conv_test.cpp` + `DEVELOPMENT_STATUS.md` (the test is the only assignment source changed); leave the gitignored `build/`/`spv/`, `scratch/`, `tests/fixtures/`, and `docs/windows/port/...` untouched. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
+
+## Phase 3B.4E.2C.2C.1 — FP16 Batched Convolution C3/C4 Acceptance **COMPLETE — GPU EXECUTION VERIFIED, ALL SIX PASS, ringOut bit-for-bit, in-place ring specialization, maxYErr 5.96e-08**
+
+- **Scope.** Extend `tests/ornith_gdn_conv_test.cpp` with Conv C3 and Conv C4, verifying the production `gdn_conv_b.comp` **FP16** specialization and its two ring-update contracts, while preserving Conv A, B, C1, C2. Modified only `tests/ornith_gdn_conv_test.cpp` + `DEVELOPMENT_STATUS.md`; no production-shader change, no new CMake target, no new runnables (the existing `ornith_gdn_conv_test` target now runs all six fixtures).
+
+- **C3 (in-place ring update).** T=5, xStride=8192=C, ringOut=0 (in-place ring overwrite), FP16. Dispatch specialization `{1u,1u}` (constant_id 0=OUT_FP16, 1=IN_FP16). `ringInPreserved == 0` (the input ring is overwritten in place — correct), `xPreserved == 1`, `wPreserved == 1`, `ringCorrupt == 0`, `ringMatch == 3*C` bit-for-bit.
+
+- **C4 (separate ring output).** T=17, xStride=12288, ringOut=valid separate nonzero buffer, FP16. `ringInPreserved == 1` (input ring left intact — correct), `xPreserved == 1`, `wPreserved == 1`, `ringCorrupt == 0`, `ringMatch == 3*C` bit-for-bit.
+
+- **CPU reference.** Consumes FP16-rounded inputs; rounds the expected output to FP16 before comparison (same `{1u,1u}` FP16 specialization as the shader). Acceptance: finite outputs within 1 FP16 ULP, zero nonfinite, exact bit-for-bit FP32 ring, preserved input FP16, intact guards.
+
+- **Genuine GPU verification** (`build\ornith_gdn_conv_test.exe`, physical device `AMD Radeon 780M Graphics`, vendor 0x1002, driver 2147483647, type 1): all six fixtures PASS, exit 0.
+  - Conv A: `ring=24576 y=8192 matched=32768 nonfinite=0 nonmatch=0 guardCorrupt=0 gChecked=2048 maxRingErr=0 maxYErr=4.47035e-08 maxErr=4.47035e-08` **PASS**.
+  - Conv B: `ornith_gdn_conv[B]: ring5=122880 y5=40960 ringMatch=5 ringNonmatch=0 yMatch=40960 yNonfinite=0 yNonmatch=0 xPreserved=5 wPreserved=5 guardCorrupt=0 maxRingErr=0 maxYErr=5.96046e-08` **PASS**.
+  - Conv C1 (fp32): `out=40960 ring=24576 outMatch=40960 outNonfinite=0 outNonmatch=0 ringMatch=24576 ringNonmatch=0 ringCorrupt=0 xPreserved=1 wPreserved=1 ringInPreserved=1 guardCorrupt=0 maxYErr=5.96e-08` **PASS**.
+  - Conv C2 (fp32): `out=139264 ring=24576 outMatch=139264 outNonfinite=0 outNonmatch=0 ringMatch=24576 ringNonmatch=0 ringCorrupt=0 xPreserved=1 wPreserved=1 ringInPreserved=1 guardCorrupt=0 maxYErr=5.96e-08` **PASS**.
+  - Conv C3 (fp16, in-place ring): `out=40960 ring=24576 outMatch=40960 outNonfinite=0 outNonmatch=0 ringMatch=24576 ringNonmatch=0 ringCorrupt=0 xPreserved=1 wPreserved=1 ringInPreserved=0 guardCorrupt=0` **PASS**.
+  - Conv C4 (fp16, separate ring): `out=139264 ring=24576 outMatch=139264 outNonfinite=0 outNonmatch=0 ringMatch=24576 ringNonmatch=0 ringCorrupt=0 xPreserved=1 wPreserved=1 ringInPreserved=1 guardCorrupt=0` **PASS**.
+  - Overall: `ornith_gdn_conv: Conv A PASS  Conv B PASS  Conv C1 PASS  Conv C2 PASS  Conv C3 PASS  Conv C4 PASS` then `ornith_gdn_conv: PASS`, exit 0. `maxRingErr=0` ⇒ ringOut written bit-for-bit; `maxYErr 5.96e-08` within 1 FP16 ULP.
+
+- **Build.** `Launch-VsDevShell.ps1 -Arch amd64` + `cmake --build build --config Release --target ornith_gdn_conv_test` → BUILD_EXIT=0. Compiler hit once on a missing `uni` lambda in `fp16_fill` (a local signed-uniform generator used by every other fill function); restored it after `round_bf16`, rebuilt clean. Continuation-line alignment fixed to 14-space `(` alignment (matching okC1/okC2).
+
+- **SPIR-V validation.** genuine `spirv-val.exe --target-env vulkan1.3 build\spv\gdn_conv_b.spv` → exit 0 (the single SPIR-V shared by both FP32 and FP16 pipelines). Note: the `-s` flag returns exit 1; run without `-s`.
+
+- **Data safety.** No weights loaded/downloaded/converted. Same guarded-buffer convention (256-byte sentinel guards); input FP16 + BF16 payload verified bit-for-bit unchanged on both C3 and C4; in-place ring overwrite (C3) vs. preserved input ring (C4) confirmed by `ringInPreserved`. All allocated buffers freed.
+
+- **Git.** branch `windows-port`, HEAD `76e69a3`, in sync with `origin/windows-port` (verified equal). Commit **only** the two assignment files (`tests/ornith_gdn_conv_test.cpp`, `DEVELOPMENT_STATUS.md`); leave uncommitted: `tests/fixtures/` + `docs/windows/port/PHASE-3B.4C-ORNITH-METADATA-CONTRACT.md` (read-only metadata preserve), gitignored `build/`/`spv/`, `scratch/`. Normal fast-forward push; verify local HEAD == remote `origin/windows-port`.
+
+- **Work State.** COMPLETE. Conv C3/C4 implemented (`run_batched_fp16` FP16 specialization `{1u,1u}`; in-place ring ringOut=0 for C3 and separate nonzero ringOut for C4; CPU reference consumes FP16-rounded inputs, rounds expected output to FP16); built (restored missing `uni` lambda); verified on genuine 780M (all six fixtures PASS, exit 0); `gdn_conv_b.spv` validated; committed only assignment files; pushed; local HEAD verified == remote.
+
+- **Restrictions honored (future).** No FP16 convolution beyond C3/C4, integrated recurrence, production routing, tensor loading, or model inference. No production shader change. No new CMake target. No system/config change. No weights loaded.
