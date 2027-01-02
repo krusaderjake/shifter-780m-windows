@@ -139,17 +139,24 @@ int main(int argc, char *argv[]) {
     pass = false;
   }
 
-  // Create ONLY the device-compatible gdn_rec_s pipeline (96-byte RecSPush ABI,
-  // specialization {0u}). Do NOT create or dispatch gdn_rec_b.
-  vk::Pipeline p = vk::Pipeline{};
+  // Create the device-compatible gdn_rec_s pipelines on the physical 780M:
+  // the {0u} probe AND the production sequential {1u} specialization (both
+  // 96-byte RecSPush ABI). Require BOTH pipeline handles valid. Never create
+  // the oversized cooperative gdn_rec_b on the 780M.
+  vk::Pipeline p0 = vk::Pipeline{};
+  vk::Pipeline p1 = vk::Pipeline{};
   if (decidedSequential) {
-    p = g.pipeline(spv / "gdn_rec_s.spv", 96, {0u});
-    if (p.pipeline == VK_NULL_HANDLE) {
-      std::fputs("gdn_route_test: FAIL - gdn_rec_s pipeline could not be created on the device\n", stderr);
+    p0 = g.pipeline(spv / "gdn_rec_s.spv", 96, {0u});
+    p1 = g.pipeline(spv / "gdn_rec_s.spv", 96, {1u});
+    if (p0.pipeline == VK_NULL_HANDLE) {
+      std::fputs("gdn_route_test: FAIL - gdn_rec_s {0u} pipeline could not be created on the device\n", stderr);
+      pass = false;
+    } else if (p1.pipeline == VK_NULL_HANDLE) {
+      std::fputs("gdn_route_test: FAIL - gdn_rec_s {1u} production pipeline could not be created on the device\n", stderr);
       pass = false;
     } else {
       std::fputs("gdn_route_test: PASS - genuine AMD Radeon 780M: cooperative gdn_rec_b (59520 B) exceeds the 32768 B limit; "
-                 "gdn_route selects the sequential gdn_rec_s (1536 B); gdn_rec_s pipeline created on the device; gdn_rec_b NOT created\n", stderr);
+                 "both the {0u} probe and the production {1u} gdn_rec_s pipelines created on the device; gdn_rec_b NOT created\n", stderr);
     }
   }
   std::fprintf(stderr, "gdn_route_test: %d checks passed\n", checks);

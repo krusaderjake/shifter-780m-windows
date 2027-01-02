@@ -2,6 +2,7 @@
 // SSD-backed PLE n-gram embeddings + built-in QSA/HC MTP) on Vulkan.
 #include "model.hpp"
 #include "fa_route.hpp"
+#include "gdn_route.hpp"
 #include "fa_lowmem_dispatch.hpp"
 #include "gdn_split.hpp"
 #include "ggml_ref.hpp"
@@ -202,6 +203,31 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   };
   // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
   const bool hasCoop = gpu_.info().cooperativeMatrix;
+  // Capability-aware GDN recurrent routing (Phase 3B.4E.2C.4B): reflect the
+  // production cooperative-matrix recurrence kernel (gdn_rec_b.spv) and the
+  // sequential kernel (gdn_rec_s.spv) Shared-variable requirements, compare
+  // them against the device maxComputeSharedMemorySize, and record the verified
+  // decision. This gates the cooperative gdn_rec_b_q4 pipeline and the batched
+  // coopGdn route; it never rewrites hasCoop or global device flags.
+  {
+    const eng::SharedMem bShared = (std::filesystem::exists(spv / "gdn_rec_b.spv"))
+      ? gpu_.shaderSharedMemory(spv / "gdn_rec_b.spv") : eng::SharedMem{};
+    const eng::SharedMem sShared = (std::filesystem::exists(spv / "gdn_rec_s.spv"))
+      ? gpu_.shaderSharedMemory(spv / "gdn_rec_s.spv") : eng::SharedMem{};
+    const uint64_t limit = gpu_.info().maxComputeSharedMemorySize;
+    const auto route = eng::gdn_route(hasCoop, bShared, sShared, limit);
+    if (route == eng::GdnRoute::Unsupported)
+      throw sq::Error("gdn_route: no GDN recurrence kernel fits device "
+                      "maxComputeSharedMemorySize");
+    gdnCooperativeRoute_ = (route == eng::GdnRoute::Cooperative);
+    std::fprintf(stderr,
+      "gdn_route: cooperativeMatrix=%s -> %s; gdn_rec_b %llu B, "
+      "gdn_rec_s %llu B, device limit %llu B\n",
+      hasCoop ? "true" : "false",
+      gdnCooperativeRoute_ ? "Cooperative" : "Sequential",
+      (unsigned long long)bShared.bytes, (unsigned long long)sShared.bytes,
+      (unsigned long long)limit);
+  }
   auto kvEnv = [](const char *name) {
     const char *e = std::getenv(name);
     return e && *e && std::string(e) != "0";
@@ -393,7 +419,7 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   pipe_["gdn_rec_s_q4"] = mk("gdn_rec_s", sizeof(RecSPush), {1u});
   pipe_["gdn_rec_s4_q4"] = mk("gdn_rec_s4", sizeof(RecSPush), {1u, gdnSpl_, 512u / gdnSpl_});
   pipe_["gdn_norm_gate_q4"] = mk("gdn_norm_gate", sizeof(RecSPush), {1u});
-  if (hasCoop)
+  if (gdnCooperativeRoute_)
     pipe_["gdn_rec_b_q4"] = mk("gdn_rec_b", sizeof(RecBPush), {1u, 1u, 1u, 1u});
 
   // Dense Attention + QSA Lightning Indexer
@@ -1786,7 +1812,7 @@ void Model::qwen4_layer_batch(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t g
     const uint64_t st = state_.address + uint64_t(gdnIdx) * gdnBytes;
     const uint64_t ring = st + uint64_t(c.linValueHeads) * 128 * 128 * 4;
     const uint32_t C = 2 * c.linKeyHeads * 128 + c.linValueHeads * 128;
-    const bool coopGdn = gpu_.info().cooperativeMatrix;
+    const bool coopGdn = gdnCooperativeRoute_;
     qwen4_linear(p + "gdn.query", R("cur"), Tn, R("big"), C, C, R("z"), c.linValueHeads * 128,
                  true, false, true, coopGdn);
     Bf16BPush ab{addr(p + "gdn.a_projection"), R("cur"), R("ab"), H, 2 * c.linValueHeads, Tn};

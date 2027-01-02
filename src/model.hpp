@@ -314,6 +314,12 @@ private:
   // maxComputeSharedMemorySize, so the numerically-verified low-memory dense
   // kernel (attn_fa_lowmem) must be used for prefill. Computed in qwen4_init.
   bool faLowmemRoute_ = false;
+  // Capability-aware GDN recurrent routing (Phase 3B.4E.2C.4B): true when the
+  // production cooperative-matrix recurrence kernel (gdn_rec_b.spv) fits the
+  // device maxComputeSharedMemorySize. Computed in qwen4_init from the verified
+  // shaderSharedMemory lookup; gates the cooperative gdn_rec_b_q4 pipeline and
+  // the batched coopGdn route.
+  bool gdnCooperativeRoute_ = false;
   uint32_t inkSlots_ = 0;
   uint32_t qsaLayers_ = 0;
   uint64_t pleRingOff_ = 0;
