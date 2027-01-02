@@ -586,6 +586,9 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
 - **Authoritative target:** `Ornith-1.5-35B-A3B-Kruse-IQ2-Q2K-Mixed-v1.gguf`, 12 237 510 912 B
   (11.40 GiB), GGUF v3, arch `qwen35moe`, IQ2/Q2K Mixed, 753 tensors, vocab 248320. bf16 shards
   (37.02 + 29.16 GiB) carry identical `qwen35moe` metadata.
+- **M2 family inventory (canonical ggml_ref.hpp codecs: Q2_K/Q6_K/IQ2_XXS, NOT Q1_R/Q4_M/SQ8_1):** routed_down 41 (Q2_K+Q8_0, 3.808 GiB), routed_gate 41 (IQ2_XXS+Q8_0, 3.053 GiB), routed_up 41 (IQ2_XXS+Q8_0), output_proj 12 (Q6_K+Q8_0, 0.576 GiB), embedding 1 (Q6_K, 0.390 GiB), gated_qkv 30 (Q6_K), gated_gate 30 (Q6_K), ssm 210 (BF16+F32+Q8_0), full_q/k_v/output 11 (Q6_K+Q8_0), router_gate 41 (F32), shared_down/up/gate 41 (Q6_K+Q8_0), router_shexp/post_attn_norm/attn_norm 41 (F32). Per-type distribution (canonical): F32×310, Q6_K×221, Q8_0×42, BF16×60, Q2_K×40, IQ2_XXS×80 = 753.
+- **M3 extent validation (absolute offsets = data_start + rel_offset, GGUF v3):** data_start 11 003 648, all offsets 32-aligned, 0 before data_start, 0 beyond file, 0 overlap. sum(tensor_bytes) = 12 226 507 264 = fsize - data_start exactly (payload bytes, not element count).
+- **M4 memory footprint:** IQ2_XXS 5 536 481 280 B, Q2_K 3 523 215 360 B, Q8_0 1 704 591 360 B, Q6_K 1 363 353 600 B, F32 91 001 344 B, BF16 7 864 320 B; total 12 226 507 264 B = file data. 753 tensors reconcile to the file size.
 - **Discrepancy resolved (three independent confirmations of 40):** (1) `block_count` 41 −
   `nextn` 1; (2) engine parser `config_from_qwen35moe` computes `k.layers = block_count - nextn`
   = 40; (3) distinct tensor layer indices `blk.0..40` contiguous (41), with `blk.40` = nextn
@@ -645,6 +648,14 @@ BIOS-configured UMA frame-buffer allocation. **Do not assume a Radeon 780M** —
   (`scripts\windows\ornith_gguf_meta.py`, `scripts\windows\ornith_mem.py`); all other untracked
   diagnostics (build artifacts, `tests/qwen36_fa_slice.cpp`, `_gguf_inspect.py`, `.status\`
   probes) left uncommitted.
+
+## Phase 3B.4E.3B.1 — Ornith quantized-codec expert byte-range math (Q2_K / IQ2_XXS / Q8_0 + BF16) **COMPLETE - NATIVE TEST PASS (61/61, exit 0)**
+
+- **Scope.** Extend the metadata-only Ornith GGUF expert tensor mapper (`src/ornith_tensor_mapping.{hpp,cpp}` + `tests/ornith_tensor_mapping_test.cpp`) to compute compressed GGML expert storage/byte-ranges for the quantized codecs Q2_K, IQ2_XXS, Q8_0 as well as the BF16 source descriptor — **no** weights, **no** runtime dispatch, **no** model load, **no** download. The byte math derives from the authoritative block-aware `ggml_ref::row_bytes` contract; the previous local scalar `ggml_bytes`/`per_expert` type-size interpretation was removed.
+- **Byte contract.** `rowBytes = row_bytes(type, ne[0])`, `expertBytes = rowBytes*ne[1]`, `payloadBytes = expertBytes*ne[2]`; expert e occupies the exclusive range `[e*expertBytes, (e+1)*expertBytes)`. `StackedLayout` now exposes `row_bytes`/`expert_bytes`/`payload_bytes`/`slice_bytes`; the old scalar `per_expert`/`kPer`/`kTotal`/`kPayload` removed from the header and test.
+- **Trailing-1 normalization (architect-approved).** Accept exactly 3 effective dims, or 4 dims with an explicit trailing 1; the latter is normalized to 3 effective dims *before* validation + byte-range math. Dimension order preserved; singleton dims from arbitrary (non-trailing) positions and unsupported layouts are rejected rather than silently accepted; no scope expansion.
+- **M1 (metadata-only, decisive).** `build\ornith_tensor_mapping_test.exe` — **61 checks PASS, exit 0**, run natively on the physical Windows machine. Byte math reconciles exactly with `ggml_ref::row_bytes`: BF16 `down`/`gate`/`up` → `row_bytes(512)=1024`, `expert_bytes=2097152`, `payload_bytes=536870912` (orientation-independent); Q2_K → `row_bytes(512)=168`, `expert_bytes=344064`, `payload_bytes=88080384`; IQ2_XXS → `row_bytes(2048)=528`, `expert_bytes=270336`, `payload_bytes=69206016`; Q8_0 → `row_bytes(512)=544`, `expert_bytes=1114112`, `payload_bytes=285212672`. Covers mapping-contract, quantized codecs, 3D-vs-4D-trailing-1 regression (identical row/expert/payload + byte ranges), and guards (codec + block-alignment + checked arithmetic + expert naming + valid index before slicing).
+- **Git:** branch `windows-port`, HEAD `84e65d7c75a6573912851cc1542fb0a5ff246e19`, in sync with `origin/windows-port`. Committed **only** the assignment changes (`src/ornith_tensor_mapping.{hpp,cpp}`, `tests/ornith_tensor_mapping_test.cpp`, `DEVELOPMENT_STATUS.md`); untracked diagnostic scratch (`8`, `docs/windows-port/PHASE-3B.4C-ORNITH-METADATA-CONTRACT.md`, `scratch\`, `tests/fixtures\`) left uncommitted per the bounded scope.
 
 ## Phase 3B.4C — Ornith expert tensor layout hardening + mapping-checkpoint consolidation **COMPLETE**
 

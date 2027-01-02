@@ -1,13 +1,25 @@
 // Ornith (qwen35moe) tensor-descriptor -> native Shifter tensor-contract mapping.
 //
-// Phase 3B.4C. Metadata-only contract: given a GGUF tensor *descriptor* (name,
-// shape, ggml type) it derives the native Shifter expert path it maps to
-// (`text.layers.{N}.moe.experts.0.{gate,up,down}`) and the stacked-expert layout
-// math (flat element/byte slice for expert e). It NEVER reads tensor values,
-// NEVER loads a model, and NEVER routes to production — it is pure metadata.
+// Phase 3B.4E.3B.1. Metadata-only contract: given a GGUF expert tensor
+// *descriptor* (name, shape, ggml type) it derives the native Shifter expert
+// path it maps to (`text.layers.{N}.moe.experts.0.{gate,up,down}`) and the
+// stacked-expert byte-slice math (byte range for expert e). It NEVER reads
+// tensor values, NEVER loads a model, and NEVER routes to production — it is
+// pure metadata. It does NOT establish generic execution-engine compatibility;
+// the native path identifies raw stacked expert projections only.
 //
 // The native expert path uses expert slot 0 (the stacked slot); all 256 stacked
-// experts share that slot, and the stacked layout math selects expert e at runtime.
+// experts share that slot, and the stacked byte-slice math selects expert e at
+// runtime. The expert byte range is relative to the *beginning of the tensor
+// payload* and uses an EXCLUSIVE end: [e*expert_bytes, e*expert_bytes+expert_bytes).
+//
+// The stacked byte layout is derived from the authoritative ggml_ref::info and
+// ggml_ref::row_bytes contracts (block-aware), not a scalar bytes-per-element
+// value. This supports the actual quantized expert codecs Q2_K, IQ2_XXS, Q8_0
+// as well as the BF16 source descriptor. The 256-expert dimension is trailing
+// (the positive dimension after the two projection dims); a trailing 1 (the
+// GGUF 4th dim) is harmless and ignored. Non-trailing expert dimensions are
+// rejected rather than treated as contiguous expert slices.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -35,25 +47,30 @@ struct NativeContract {
   }
 };
 
-// Stacked-expert layout math for a qwen35moe stacked expert tensor such as
-// the recorded descriptors: down=(512,2048,256), gate/up=(2048,512,256). The
-// stacked expert count is the *trailing* 256 (not the leading dim), but the
-// math derives per-expert elements as (all dims) / expert_count rather than
-// assuming experts is shape[0] — so it is orientation-independent: gate/up
-// (2048,512) and down (512,2048) yield the same per_expert. Expert e occupies
-// flat elements [e*per, (e+1)*per) and the matching byte range.
+// Stacked-expert byte-range math, derived from the authoritative
+// ggml_ref::row_bytes contract (block-aware), NOT a scalar bytes-per-element.
+// Given the three *effective* dims ne[0],ne[1],ne[2] (after normalizing a
+// trailing 1) and the ggml type:
+//   rowBytes    = row_bytes(type, ne[0])   // bytes of one row of ne[0] weights
+//   expertBytes = rowBytes * ne[1]          // bytes backing one expert slice
+//   payloadBytes = expertBytes * ne[2]      // bytes of the whole tensor payload
+// Expert e occupies the exclusive byte range [e*expertBytes, (e+1)*expertBytes).
+// The 256-expert dim is ne[2] (the trailing positive dimension); a trailing 1
+// (the GGUF 4th dim) is normalized away before this math.
 struct StackedLayout {
-  uint64_t experts = 0;          // stacked expert count (256 for Ornith)
-  uint64_t per_expert = 0;       // elements per expert (all dims / experts)
-  uint64_t total_elements() const { return experts * per_expert; }
-  uint32_t bytes_per_elem = 0;   // e.g. 2 for bf16 (type 30)
-  uint64_t payload_bytes() const { return total_elements() * bytes_per_elem; }
-  std::pair<uint64_t, uint64_t> slice_elements(uint64_t e) const {
-    return { e * per_expert, static_cast<uint64_t>(e + 1) * per_expert };
-  }
+  uint64_t ne[3] = {0, 0, 0};    // effective projection dims: (n0, n1, experts)
+  uint64_t experts = 0;          // stacked expert count = ne[2] (256 for Ornith)
+  uint64_t row_bytes = 0;        // row_bytes(type, ne[0])
+  uint64_t expert_bytes = 0;     // row_bytes * ne[1]
+  uint64_t payload_bytes = 0;    // expert_bytes * ne[2]
+
+  // Byte range for expert e: [e*expert_bytes, (e+1)*expert_bytes). The caller
+  // must supply a valid index (0 <= e < experts); the guard rejects an
+  // invalid index before slicing. Returns {0,0} for an out-of-range e.
   std::pair<uint64_t, uint64_t> slice_bytes(uint64_t e) const {
-    const uint64_t s = e * per_expert * bytes_per_elem;
-    const uint64_t en = static_cast<uint64_t>(e + 1) * per_expert * bytes_per_elem;
+    if (e >= experts || expert_bytes == 0) return {0, 0};
+    const uint64_t s = e * expert_bytes;
+    const uint64_t en = static_cast<uint64_t>(e + 1) * expert_bytes;
     return { s, en };
   }
 };

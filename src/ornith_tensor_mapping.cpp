@@ -1,10 +1,13 @@
 // Ornith (qwen35moe) tensor-descriptor -> native Shifter tensor-contract mapping.
 //
-// Phase 3B.4C. Metadata-only: this file maps a GGUF expert tensor *descriptor*
-// (name, shape, ggml type) to the native Shifter expert contract
+// Phase 3B.4E.3B.1. Metadata-only: this file maps a GGUF expert tensor
+// *descriptor* (name, shape, ggml type) to the native Shifter expert contract
 // `text.layers.{N}.moe.experts.0.{gate,up,down}` and to the stacked-expert
-// layout math. It NEVER reads tensor values, NEVER loads a model, and NEVER
-// routes to production.
+// byte-range math. It NEVER reads tensor values, NEVER loads a model, and NEVER
+// routes to production. The byte ranges are derived from the authoritative
+// ggml_ref::row_bytes contract (block-aware), not a scalar bytes-per-element;
+// the quantized expert codecs Q2_K / IQ2_XXS / Q8_0 as well as BF16 are
+// supported, and a trailing GGUF 1 (4th dim) is normalized before the math.
 //
 // Recorded Ornith descriptor (from both shards, read-only). The stacked expert
 // count (256) is the TRAILING dim for every projection; the two projection dims
@@ -14,6 +17,7 @@
 //   blk.N.ffn_up_exps.weight     BF16, shape (2048, 512, 256), type 30
 //
 #include "ornith_tensor_mapping.hpp"
+#include "ggml_ref.hpp"   // row_bytes, info — authoritative block-aware codec math
 
 namespace ornith {
 
@@ -62,55 +66,62 @@ bool parse_projection(const std::string& name, std::string& proj) {
   return true;
 }
 
-// ggml type -> element byte size (unquantized types only). 30 = bf16 = 2.
-// Returns 0 for unknown / quantized block types (a guard, never materialized).
-uint32_t ggml_bytes(uint32_t type) {
-  switch (type) {
-    case 0:  case 1:  return 1;   // u8, i8
-    case 2:  case 3:  return 2;   // u16, i16
-    case 4:  case 5:  return 4;   // u32, i32, f32
-    case 10: case 11: case 12: return 8;  // u64, i64, f64
-    case 30: return 2;             // bf16
-    default: return 0;
+// Normalizes the descriptor shape to three effective dims, honoring the GGUF
+// convention of a trailing 1. Returns false unless the shape is exactly 3 dims,
+// or 4 dims whose 4th is explicitly 1. Preserves dimension order; never removes
+// a singleton from an arbitrary (non-trailing) position.
+bool normalize_shape(const std::vector<uint64_t>& shape, uint64_t out[3]) {
+  if (shape.size() == 3) {
+    out[0] = shape[0]; out[1] = shape[1]; out[2] = shape[2];
+    return true;
   }
+  if (shape.size() == 4 && shape[3] == 1) {
+    out[0] = shape[0]; out[1] = shape[1]; out[2] = shape[2];
+    return true;
+  }
+  return false;
 }
 
 } // namespace
 
 bool map_expert(const TensorDescriptor& d, NativeContract& c, StackedLayout& layout) {
-  const uint32_t zero = kNativeExpertSlot;
-
   // Guards: parse name (metadata only).
   if (!parse_layer(d.name, c.layer)) return false;
   if (!parse_projection(d.name, c.projection)) return false;
-  c.expert = zero;
+  c.expert = kNativeExpertSlot;
 
-  // Guards: descriptor must be a 3-dim stacked expert tensor.
-  if (d.shape.size() != 3) return false;
+  // Normalize shape: exactly 3 positive dims, or 4 dims with a trailing 1.
+  uint64_t ne[3];
+  if (!normalize_shape(d.shape, ne)) return false;
 
-  // Identify the stacked expert dim: the shape element equal to the qwen35moe
-  // expert count. For the recorded descriptor (512, 2048, 256) this is the
-  // TRAILING 256; the layout math is independent of which dim carries it.
-  int expert_idx = -1;
-  for (int i = 0; i < 3; ++i) {
-    if (d.shape[i] == kExpertCount) {
-      if (expert_idx >= 0) return false;  // two expert dims -> malformed
-      expert_idx = i;
-    }
-  }
-  if (expert_idx < 0) return false;  // expert count not present -> not mapped
+  // Exactly three positive dims; the 256-expert dim is the trailing one (ne[2]).
+  if (ne[0] == 0 || ne[1] == 0 || ne[2] == 0) return false;
+  if (ne[2] != kExpertCount) return false;  // expert dim must be the trailing 256
 
-  // Elements per expert = product of the non-expert dims.
-  uint64_t per = 1;
-  for (int i = 0; i < 3; ++i) {
-    if (i != expert_idx) per *= static_cast<uint64_t>(d.shape[i]);
-  }
+  // Reject non-trailing / ambiguous expert dims: the expert dim is uniquely
+  // ne[2]; if a leading dim also equals 256 the expert dim is ambiguous.
+  if (ne[0] == kExpertCount || ne[1] == kExpertCount) return false;
 
-  layout.experts = kExpertCount;
-  layout.per_expert = per;
-  const uint32_t bytes = ggml_bytes(d.type);
-  if (bytes == 0) return false;  // unknown / quantized type: never materialized
-  layout.bytes_per_elem = bytes;
+  // Supported codec + block-alignment of dim 0 (row_bytes requires it).
+  const ggml_ref::Info i = ggml_ref::info(d.type);
+  if (!i.qk) return false;  // unsupported / unknown codec
+  if (ne[0] % i.qk != 0) return false;  // dim 0 not a whole number of blocks
+
+  // Byte ranges derived from ggml_ref::row_bytes (block-aware, not a scalar).
+  const uint64_t rb = ggml_ref::row_bytes(d.type, ne[0]);
+  if (rb == 0) return false;  // alignment / unknown codec guard
+
+  // Checked arithmetic (no uint overflow): expert_bytes = rb * ne[1].
+  const uint64_t eb = ne[1] * rb;
+  if (eb / ne[1] != rb) return false;  // overflow guard
+  const uint64_t pb = ne[2] * eb;
+  if (pb / ne[2] != eb) return false;  // overflow guard
+
+  layout.ne[0] = ne[0]; layout.ne[1] = ne[1]; layout.ne[2] = ne[2];
+  layout.experts = ne[2];
+  layout.row_bytes = rb;
+  layout.expert_bytes = eb;
+  layout.payload_bytes = pb;
   return true;
 }
 

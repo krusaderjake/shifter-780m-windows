@@ -56,9 +56,10 @@ int main() {
   const std::vector<uint64_t> kDown{512u, 2048u, 256u};   // ffn_down_exps.weight
   const std::vector<uint64_t> kGate{2048u, 512u, 256u};   // ffn_gate_exps.weight
   const std::vector<uint64_t> kUp{2048u, 512u, 256u};     // ffn_up_exps.weight
-  const uint64_t kPer = 512u * 2048u;         // elements per expert (orientation-independent)
-  const uint64_t kTotal = 256u * kPer;        // 268,435,456
-  const uint64_t kPayload = kTotal * 2u;      // bf16 payload bytes
+  // bf16 (type 30) expert bytes = row_bytes(type, n0) * n1, orientation-independent:
+  //   down (512,2048): row_bytes(512)=1024, * 2048 = 2097152
+  //   gate (2048,512): row_bytes(2048)=4096, * 512  = 2097152
+  constexpr uint64_t kExpertBytes = (uint64_t)(2048u * 512u * 2u);  // 2,097,152
 
   // ---- Mapping contract: native path derivation.
   {
@@ -74,7 +75,7 @@ int main() {
       expect("blk." + std::to_string(ln) + " -> down slot", c.expert, (uint32_t)0);
       expect("blk." + std::to_string(ln) + " -> down layer", c.layer, ln);
       expect("blk." + std::to_string(ln) + " -> down experts (trailing 256)", lay.experts, (uint64_t)256u);
-      expect("blk." + std::to_string(ln) + " -> down per_expert", lay.per_expert, kPer);
+      expect("blk." + std::to_string(ln) + " -> down expert_bytes (bf16)", lay.expert_bytes, kExpertBytes);
     }
     // gate + up, same layer — transposed orientation (2048,512,256)
     {
@@ -83,42 +84,97 @@ int main() {
       map_expert(desc("blk.10.ffn_gate_exps.weight", kGate, 30), c, lay);
       expectStr("gate path", c.path(), "text.layers.10.moe.experts.0.gate");
       expect("gate experts (trailing 256)", lay.experts, (uint64_t)256u);
-      expect("gate per_expert (orientation-independent)", lay.per_expert, kPer);
+      expect("gate expert_bytes (orientation-independent)", lay.expert_bytes, kExpertBytes);
       map_expert(desc("blk.10.ffn_up_exps.weight", kUp, 30), c, lay);
       expectStr("up path", c.path(), "text.layers.10.moe.experts.0.up");
       expect("up experts (trailing 256)", lay.experts, (uint64_t)256u);
-      expect("up per_expert (orientation-independent)", lay.per_expert, kPer);
+      expect("up expert_bytes (orientation-independent)", lay.expert_bytes, kExpertBytes);
     }
   }
 
-  // ---- Stacked layout math.
+  // ---- Stacked layout math (byte ranges via ggml_ref::row_bytes), bf16.
   {
     std::puts("  Stacked layout math (down 512,2048,256), bf16:");
     NativeContract c;
     StackedLayout lay;
     map_expert(desc("blk.0.ffn_down_exps.weight", kDown, 30), c, lay);
     expect("experts (trailing 256)", lay.experts, (uint64_t)256u);
-    expect("per_expert = 512*2048", lay.per_expert, kPer);
-    expect("total_elements", lay.total_elements(), kTotal);
-    expect("payload_bytes (bf16 x2)", lay.payload_bytes(), kPayload);
-    expect("bytes_per_elem bf16", lay.bytes_per_elem, (uint32_t)2u);
-
-    auto s0 = lay.slice_elements(0);
-    expect("slice_elements(0).start", s0.first, (uint64_t)0u);
-    expect("slice_elements(0).end", s0.second, kPer);
+    expect("row_bytes(bf16,512)", lay.row_bytes, (uint64_t)1024u);            // 512/1*2
+    expect("expert_bytes (bf16)", lay.expert_bytes, (uint64_t)(1024u*2048u));
+    expect("payload_bytes (bf16)", lay.payload_bytes, (uint64_t)536870912u);
 
     auto b0 = lay.slice_bytes(0);
     expect("slice_bytes(0).start", b0.first, (uint64_t)0u);
-    expect("slice_bytes(0).end", b0.second, kPer * 2u);
+    expect("slice_bytes(0).end", b0.second, lay.expert_bytes);
 
     auto be = lay.slice_bytes(255u);
-    expect("slice_bytes(255).start", be.first, (uint64_t)(255u * kPer * 2u));
-    expect("slice_bytes(255).end", be.second, (uint64_t)(256u * kPer * 2u));
+    expect("slice_bytes(255).start", be.first, (uint64_t)(255u*lay.expert_bytes));
+    expect("slice_bytes(255).end", be.second, (uint64_t)(256u*lay.expert_bytes));
 
     // Contiguity / no-overlap: consecutive expert byte slices are adjacent.
     auto ba = lay.slice_bytes(42u);
     auto bb = lay.slice_bytes(43u);
     expect("adjacent slices (b.end == b.start)", ba.second, bb.first);
+
+    // Invalid expert index rejected before slicing.
+    auto bo = lay.slice_bytes(256u);
+    check("slice_bytes(256) rejected (out of range)", bo.first == 0u && bo.second == 0u);
+  }
+
+  // ---- Quantized expert codecs (Q2_K, IQ2_XXS, Q8_0) via ggml_ref::row_bytes.
+  {
+    std::puts("  Quantized expert codecs (byte ranges):");
+    // down: (512,2048,256)
+    {
+      NativeContract c; StackedLayout lay;
+      map_expert(desc("blk.0.ffn_down_exps.weight", kDown, 10 /*Q2_K*/), c, lay);
+      expect("Q2_K down row_bytes(512)", lay.row_bytes, (uint64_t)168u);      // 512/256*84
+      expect("Q2_K down expert_bytes", lay.expert_bytes, (uint64_t)(168u*2048u));
+      expect("Q2_K down payload_bytes", lay.payload_bytes, (uint64_t)88080384u);
+      // gate/up: (2048,512,256)
+      NativeContract cg; StackedLayout layg;
+      map_expert(desc("blk.0.ffn_gate_exps.weight", kGate, 16 /*IQ2_XXS*/), cg, layg);
+      expect("IQ2_XXS gate row_bytes(2048)", layg.row_bytes, (uint64_t)528u);   // 2048/256*66
+      expect("IQ2_XXS gate expert_bytes", layg.expert_bytes, (uint64_t)(528u*512u));
+      expect("IQ2_XXS gate payload_bytes", layg.payload_bytes, (uint64_t)69206016u);
+    }
+    {
+      NativeContract c; StackedLayout lay;
+      map_expert(desc("blk.0.ffn_down_exps.weight", kDown, 8 /*Q8_0*/), c, lay);
+      expect("Q8_0 row_bytes(512)", lay.row_bytes, (uint64_t)544u);    // 512/32*34
+      expect("Q8_0 expert_bytes", lay.expert_bytes, (uint64_t)(544u*2048u));
+      expect("Q8_0 payload_bytes", lay.payload_bytes, (uint64_t)285212672u);
+    }
+  }
+
+  // ---- 3D vs 4D regression: identical row/expert/payload sizes + byte ranges.
+  {
+    std::puts("  3D vs 4D-trailing-1 regression (identical math):");
+    const std::vector<uint64_t> kDown4{512u, 2048u, 256u, 1u};  // real descriptor, 4D
+    const std::vector<uint64_t> kGate4{2048u, 512u, 256u, 1u};
+    {
+      NativeContract c3; StackedLayout l3;
+      map_expert(desc("blk.0.ffn_down_exps.weight", kDown, 30), c3, l3);
+      NativeContract c4; StackedLayout l4;
+      map_expert(desc("blk.0.ffn_down_exps.weight", kDown4, 30), c4, l4);
+      expect("3D==4D both map (down bf16)", (bool)(l3.row_bytes>0 && l4.row_bytes>0), true);
+      expect("3D==4D row_bytes", l3.row_bytes, l4.row_bytes);
+      expect("3D==4D expert_bytes", l3.expert_bytes, l4.expert_bytes);
+      expect("3D==4D payload_bytes", l3.payload_bytes, l4.payload_bytes);
+      auto b3 = l3.slice_bytes(255u), b4 = l4.slice_bytes(255u);
+      check("3D==4D slice_bytes(255).start", b3.first == b4.first);
+      check("3D==4D slice_bytes(255).end", b3.second == b4.second);
+    }
+    {
+      // gate/up IQ2_XXS: 3D vs 4D identical.
+      NativeContract c3; StackedLayout l3;
+      map_expert(desc("blk.0.ffn_gate_exps.weight", kGate, 16), c3, l3);
+      NativeContract c4; StackedLayout l4;
+      map_expert(desc("blk.0.ffn_gate_exps.weight", kGate4, 16), c4, l4);
+      expect("3D==4D row_bytes (gate IQ2)", l3.row_bytes, l4.row_bytes);
+      expect("3D==4D expert_bytes (gate IQ2)", l3.expert_bytes, l4.expert_bytes);
+      expect("3D==4D payload_bytes (gate IQ2)", l3.payload_bytes, l4.payload_bytes);
+    }
   }
 
   // ---- Guards (never-materialized): bad descriptors must map to false.
@@ -153,8 +209,8 @@ int main() {
   // ---- Orientation contract + robustness guards (metadata-only).
   // The stacked expert dim (256) is trailing for every projection; the two
   // projection dims differ by orientation (down=(512,2048), gate/up=(2048,512)).
-  // The layout math is orientation-independent: per_expert = product of the
-  // non-expert dims for all three.
+  // The byte-range math is orientation-independent: expert_bytes =
+  //   row_bytes(type, n0) * n1 yields the same value for all three.
   {
     std::puts("  Orientation contract + robustness guards:");
     {
@@ -162,18 +218,18 @@ int main() {
       StackedLayout lay;
       map_expert(desc("blk.0.ffn_gate_exps.weight", kGate, 30), c, lay);
       expect("gate experts (trailing 256)", lay.experts, (uint64_t)256u);
-      expect("gate per_expert = 2048*512", lay.per_expert, (uint64_t)(2048u * 512u));
+      expect("gate expert_bytes (bf16, orientation-independent)", lay.expert_bytes, kExpertBytes);
       auto g0 = lay.slice_bytes(0);
       expect("gate slice_bytes(0).start", g0.first, (uint64_t)0u);
-      expect("gate slice_bytes(0).end", g0.second, (uint64_t)(kPer * 2u));
+      expect("gate slice_bytes(0).end", g0.second, lay.expert_bytes);
       auto gl = lay.slice_bytes(255u);
-      expect("gate slice_bytes(255).end", gl.second, (uint64_t)(256u * kPer * 2u));
+      expect("gate slice_bytes(255).end", gl.second, lay.payload_bytes);
     }
     {
       NativeContract c;
       StackedLayout lay;
       map_expert(desc("blk.0.ffn_up_exps.weight", kUp, 30), c, lay);
-      expect("up per_expert = 512*2048", lay.per_expert, kPer);
+      expect("up expert_bytes (bf16, orientation-independent)", lay.expert_bytes, kExpertBytes);
     }
     // Ambiguous: two dims == 256 -> malformed (two expert dims), rejected.
     {
