@@ -80,4 +80,26 @@ struct StackedLayout {
 // tensors are mapped). Pure metadata: never reads tensor values.
 bool map_expert(const TensorDescriptor& d, NativeContract& c, StackedLayout& layout);
 
+// Metadata-only expert registration gate for the GGUF loader. Given a GGUF
+// expert tensor *descriptor* and the expected native geometry, validates that
+// the descriptor is a GPU expert codec (info(type).gpu) with the exact expected
+// layer, projection, shape (3D or 4D-trailing-1) and payload. Unlike map_expert
+// (pure metadata, no gpu check), register_expert REQUIRES info(type).gpu —
+// non-GPU codecs such as BF16 (info().gpu == false) are rejected. On success it
+// fills the validated byte counts (row_bytes as uint32_t, expert_bytes,
+// payload_bytes). Returns false otherwise.
+struct ExpertRegistration {
+  uint32_t layer;        // expected block index N (from "blk.N")
+  std::string projection; // "gate" | "up" | "down"
+  uint64_t K;            // expected projection dim 0
+  uint64_t N;            // expected projection dim 1
+  uint32_t type;         // expected ggml type (GPU expert codec)
+  uint32_t experts;      // expected stacked expert count (trailing dim)
+  uint64_t payload_bytes; // expected payload bytes (row_bytes * N * experts)
+};
+
+bool register_expert(const TensorDescriptor& d, const ExpertRegistration& e,
+                     uint32_t& out_row_bytes, uint64_t& out_expert_bytes,
+                     uint64_t& out_payload_bytes);
+
 } // namespace ornith

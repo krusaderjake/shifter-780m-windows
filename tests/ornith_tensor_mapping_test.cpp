@@ -254,6 +254,88 @@ int main() {
     }
   }
 
+
+  // ---- register_expert gate (metadata-only). Requires info(type).gpu (GPU expert
+  // codec); rejects non-GPU codecs (BF16) and wrong native geometry. Positive:
+  // down Q2_K + gate/up IQ2_XXS; negative: BF16 (gpu gate) + wrong K/layer.
+  {
+    std::puts("  register_expert gate (metadata-only):");
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "down"; e.K = 512u; e.N = 2048u;
+      e.type = 10; e.experts = 256u;
+      e.payload_bytes = (uint64_t)168u * 2048u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_down_exps.weight", kDown, 10), e, row, eb, pb);
+      expect("down Q2_K registered (gpu)", ok, true);
+      expect("down Q2_K row_bytes", row, (uint32_t)168u);
+      expect("down Q2_K expert_bytes", eb, (uint64_t)(168u * 2048u));
+      expect("down Q2_K payload_bytes", pb, (uint64_t)88080384u);
+    }
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "gate"; e.K = 2048u; e.N = 512u;
+      e.type = 16; e.experts = 256u;
+      e.payload_bytes = (uint64_t)528u * 512u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_gate_exps.weight", kGate, 16), e, row, eb, pb);
+      expect("gate IQ2_XXS registered (gpu)", ok, true);
+      expect("gate IQ2_XXS row_bytes", row, (uint32_t)528u);
+      expect("gate IQ2_XXS expert_bytes", eb, (uint64_t)(528u * 512u));
+      expect("gate IQ2_XXS payload_bytes", pb, (uint64_t)69206016u);
+    }
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "up"; e.K = 2048u; e.N = 512u;
+      e.type = 16; e.experts = 256u;
+      e.payload_bytes = (uint64_t)528u * 512u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_up_exps.weight", kUp, 16), e, row, eb, pb);
+      expect("up IQ2_XXS registered (gpu)", ok, true);
+      expect("up IQ2_XXS row_bytes", row, (uint32_t)528u);
+      expect("up IQ2_XXS payload_bytes", pb, (uint64_t)69206016u);
+    }
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "down"; e.K = 512u; e.N = 2048u;
+      e.type = 10; e.experts = 256u;
+      e.payload_bytes = (uint64_t)168u * 2048u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      const std::vector<uint64_t> kDown4{512u, 2048u, 256u, 1u};  // real 4D descriptor
+      bool ok = register_expert(desc("blk.0.ffn_down_exps.weight", kDown4, 10), e, row, eb, pb);
+      expect("down Q2_K 4D-trailing-1 registered (gpu)", ok, true);
+      expect("down Q2_K 4D row_bytes", row, (uint32_t)168u);
+    }
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "down"; e.K = 512u; e.N = 2048u;
+      e.type = 30; e.experts = 256u;  // BF16: info().gpu == false
+      e.payload_bytes = (uint64_t)1024u * 2048u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_down_exps.weight", kDown, 30), e, row, eb, pb);
+      expect("down BF16 rejected (not gpu)", ok, false);
+      expect("down BF16 row_bytes stays 0", row, (uint32_t)0u);
+    }
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 0; e.projection = "down"; e.K = 513u; e.N = 2048u;  // wrong K
+      e.type = 10; e.experts = 256u;
+      e.payload_bytes = (uint64_t)168u * 2048u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_down_exps.weight", kDown, 10), e, row, eb, pb);
+      expect("down Q2_K wrong K rejected", ok, false);
+    }
+    {
+      ornith::ExpertRegistration e;
+      e.layer = 1; e.projection = "down"; e.K = 512u; e.N = 2048u;  // wrong layer
+      e.type = 10; e.experts = 256u;
+      e.payload_bytes = (uint64_t)168u * 2048u * 256u;
+      uint32_t row = 0; uint64_t eb = 0, pb = 0;
+      bool ok = register_expert(desc("blk.0.ffn_down_exps.weight", kDown, 10), e, row, eb, pb);
+      expect("down Q2_K wrong layer rejected", ok, false);
+    }
+  }
+
   // ---- Metadata-only invariant: this test constructs descriptors from name +
   // shape + type only; it never opens a file or reads a tensor value. Asserted
   // by construction above.

@@ -68,6 +68,7 @@ set(ENGINE_SOURCES
   ${CMAKE_SOURCE_DIR}/src/vk.cpp
   ${CMAKE_SOURCE_DIR}/src/checkpoint.cpp
   ${CMAKE_SOURCE_DIR}/src/exl3_loader.cpp
+  ${CMAKE_SOURCE_DIR}/src/ornith_tensor_mapping.cpp
   ${CMAKE_SOURCE_DIR}/src/model.cpp
   ${CMAKE_SOURCE_DIR}/src/prefill.cpp
   ${CMAKE_SOURCE_DIR}/src/inkling.cpp

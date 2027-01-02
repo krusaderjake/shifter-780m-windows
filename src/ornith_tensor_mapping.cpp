@@ -125,4 +125,31 @@ bool map_expert(const TensorDescriptor& d, NativeContract& c, StackedLayout& lay
   return true;
 }
 
+bool register_expert(const TensorDescriptor& d, const ExpertRegistration& e,
+                     uint32_t& out_row_bytes, uint64_t& out_expert_bytes,
+                     uint64_t& out_payload_bytes) {
+  // Gate: only GPU-decodable expert codecs are valid; non-GPU codecs such as
+  // BF16 (info().gpu == false) are rejected. This is the loader's gpu gate,
+  // replacing the loader's inline !gi.gpu check.
+  if (!ggml_ref::info(d.type).gpu) return false;
+
+  // Metadata validation (geometry + payload) via the shared map_expert mapper.
+  NativeContract c;
+  StackedLayout lay;
+  if (!map_expert(d, c, lay)) return false;
+
+  // Exact match against the expected native geometry.
+  if (c.layer != e.layer || c.projection != e.projection) return false;
+  if (lay.ne[0] != e.K || lay.ne[1] != e.N) return false;
+  if (lay.experts != e.experts) return false;
+  if (lay.payload_bytes != e.payload_bytes) return false;
+
+  // row_bytes stored as uint32_t (w.ggmlRowBytes); guard against overflow.
+  if (lay.row_bytes > (uint64_t)UINT32_MAX) return false;
+  out_row_bytes = uint32_t(lay.row_bytes);
+  out_expert_bytes = lay.expert_bytes;
+  out_payload_bytes = lay.payload_bytes;
+  return true;
+}
+
 } // namespace ornith

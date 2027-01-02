@@ -7,6 +7,7 @@
 //   dense prefill/decode runs at full 9.5 TOPS / 79 GB/s with zero overhead.
 #include "checkpoint.hpp"
 #include "ggml_ref.hpp"
+#include "ornith_tensor_mapping.hpp" // ornith::register_expert (metadata-only expert gate)
 #include "mapped_file.hpp" // eng::MappedFile (cross-platform mmap helper)
 
 #include <nlohmann/json.hpp>
@@ -1706,9 +1707,16 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
   std::map<std::string, int> typeCount;
   auto env_on = [](const char *n) { const char *v = std::getenv(n); return v && *v && std::string(v) != "0"; };
   const bool ggAll = ggufOnly_ || env_on("ENGINE_GGUF_ALL");
-  // ENGINE_GGUF_MTP=1: the MTP head (blk.<layers>, llama.cpp's nextn block) from the GGUF as well.
-  const bool ggMtp = (ggufOnly_ && tensors.count("blk." + std::to_string(k.layers) + ".nextn.eh_proj.weight")) ||
-                     env_on("ENGINE_GGUF_MTP");
+  // Ornith (qwen35moe) has no MTP/nextn head: the trunk is the only expert set.
+  // ENGINE_GGUF_MTP is rejected as unsupported for Ornith. ggMtp is gated on
+  // config_.modelType != "qwen35_moe_text", so the MTP block and expert loop
+  // below stay limited to trunk layers (L < k.layers) for Ornith.
+  const bool is_ornith = config_.modelType == "qwen35_moe_text";
+  if (is_ornith && env_on("ENGINE_GGUF_MTP"))
+  throw Error("ENGINE_GGUF_MTP is not supported for qwen35moe (no MTP/nextn head)");
+  const bool ggMtp = (!is_ornith) &&
+                     ((ggufOnly_ && tensors.count("blk." + std::to_string(k.layers) + ".nextn.eh_proj.weight")) ||
+                       env_on("ENGINE_GGUF_MTP"));
   if (ggMtp && !tensors.count("blk." + std::to_string(k.layers) + ".nextn.eh_proj.weight"))
     throw Error("ENGINE_GGUF_MTP: the GGUF has no MTP block (blk." + std::to_string(k.layers) + ".nextn.*)");
   for (uint32_t L = 0; L < k.layers + (ggMtp ? 1u : 0u); ++L) {
@@ -1722,12 +1730,24 @@ void Checkpoint::load_gguf_experts(const std::filesystem::path &first) {
       auto it = tensors.find(gname);
       if (it == tensors.end()) throw Error("GGUF has no " + gname);
       const GgufTensor &g = it->second;
-      const ggml_ref::Info gi = ggml_ref::info(g.type);
-      if (!gi.gpu)
-        throw Error("GGUF " + gname + ": ggml type " + std::to_string(g.type) + " (" + gi.name +
-                    ") has no GPU expert kernel");
-      if (g.dims.size() != 3 || g.dims[0] != sp.K || g.dims[1] != sp.N || g.dims[2] != k.experts)
-        throw Error("GGUF " + gname + " has an unexpected shape");
+      const ggml_ref::Info gi = ggml_ref::info(g.type);   // gi.name used for typeCount below
+      // Ornith expert gate: route the info(type).gpu gate + shape check through the
+      // shared register_expert helper (requires a GPU expert codec; 3D-or-4D-trailing-1
+      // normalized by map_expert). Non-Ornith keeps the inline checks.
+      if (is_ornith) {
+        const std::string proj = std::string(sp.gg).substr(4, std::string(sp.gg).size() - 11);
+        ornith::ExpertRegistration e;
+        e.layer = L;
+        e.projection = proj;
+        e.K = sp.K;
+        e.N = sp.N;
+        e.type = g.type;
+        e.experts = k.experts;
+        e.payload_bytes = ggml_ref::row_bytes(g.type, sp.K) * sp.N * uint64_t(k.experts);
+        uint32_t row_bytes = 0; uint64_t eb = 0, pb = 0;
+        if (!ornith::register_expert(ornith::TensorDescriptor{gname, g.dims, g.type}, e, row_bytes, eb, pb))
+  throw Error("GGUF " + gname + " rejected by expert registration gate");
+      }
       // Kernel geometry: whole 64-weight K steps (gemm_iqh) and whole 128-row tiles.
       if (sp.K % 256u || sp.N % 128u) throw Error("GGUF " + gname + ": K must be a multiple of 256, N of 128");
       const std::string wname = shP + sp.sh;
