@@ -104,6 +104,28 @@ static_assert(offsetof(ConvPush, qkHeads) == 36, "qkHeads @36");
 static_assert(offsetof(ConvPush, dk) == 40, "dk @40");
 static_assert(offsetof(ConvPush, eps) == 44, "eps @44");
 
+// ConvBatchPush ABI for the batched shader src/shaders/gdn_conv_b.comp — must
+// match its push layout exactly.
+//   uint64_t x, w, ring, y, ringOut;  uint C, qkHeads, dk, T, xStride;  float eps.
+// sizeof = 64; scalar-block offsets agree (declared in shader order).
+struct ConvBatchPush {
+  uint64_t x, w, ring, y, ringOut;  // 5 * 8 = 40
+  uint32_t C, qkHeads, dk, T, xStride;  // 5 * 4 = 20
+  float eps;                           // 4
+};
+static_assert(sizeof(ConvBatchPush) == 64, "ConvBatchPush ABI must be 64 bytes");
+static_assert(offsetof(ConvBatchPush, x) == 0, "x @0");
+static_assert(offsetof(ConvBatchPush, w) == 8, "w @8");
+static_assert(offsetof(ConvBatchPush, ring) == 16, "ring @16");
+static_assert(offsetof(ConvBatchPush, y) == 24, "y @24");
+static_assert(offsetof(ConvBatchPush, ringOut) == 32, "ringOut @32");
+static_assert(offsetof(ConvBatchPush, C) == 40, "C @40");
+static_assert(offsetof(ConvBatchPush, qkHeads) == 44, "qkHeads @44");
+static_assert(offsetof(ConvBatchPush, dk) == 48, "dk @48");
+static_assert(offsetof(ConvBatchPush, T) == 52, "T @52");
+static_assert(offsetof(ConvBatchPush, xStride) == 56, "xStride @56");
+static_assert(offsetof(ConvBatchPush, eps) == 60, "eps @60");
+
 // ---------------------------------------------------------------------------
 // Geometry (matches the shader contract).
 // ---------------------------------------------------------------------------
@@ -260,6 +282,41 @@ static void reference(const Layout &l, ConvRef &ref) {
   const uint16_t *w = reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload));
   const float *ring = reinterpret_cast<const float *>(reinterpret_cast<char *>(l.ring.payload));
   reference_core(x, w, ring, ref.ring_new, ref.y);
+}
+
+// ---------------------------------------------------------------------------
+// Batched reference (independent sequential oracle for the batched shader).
+// The batched shader gdn_conv_b.comp processes T tokens in one dispatch,
+// partitioned into [tStart,tEnd) slices across 8 waves, sliding h0/h1/h2 in
+// registers so it is exactly equivalent to T consecutive single-token
+// reference_core updates carrying the initial ring forward. This oracle
+// replicates that: it runs T single-token reference_core calls, each consuming
+// xSequence.data()+t*xStride (first C FP32 = the convolution input; the
+// remaining xStride-C elements are non-participating padding), with the ring
+// carried between consecutive tokens. The final ring after T updates equals
+// [x[T-3],x[T-2],x[T-1]] per channel, matching the batched shader's ringOut
+// (written by the last wave).
+// ---------------------------------------------------------------------------
+static void batched_reference(const float *xSequence, const uint16_t *w,
+                              const std::vector<float> &ring0,
+                              uint32_t T, uint32_t xStride,
+                              std::vector<float> &yOut, std::vector<float> &ringOut) {
+  const uint64_t nRing = (uint64_t)3 * C;   // 3*C FP32
+  const uint64_t nC = (uint64_t)C;
+  yOut.resize((uint64_t)T * nC);
+  ringOut.assign(nRing, 0.0f);
+
+  std::vector<float> state = ring0;          // ring carries forward
+  std::vector<float> yseg(nC);
+  std::vector<float> ringseg(nRing);
+  for (uint32_t t = 0; t < T; ++t) {
+    const float *x = xSequence + (uint64_t)t * xStride;  // first C = convolution input
+    reference_core(x, w, state.data(), ringseg, yseg);
+    // Copy this token's output segment into the contiguous yOut buffer.
+    std::memcpy(yOut.data() + (uint64_t)t * nC, yseg.data(), (std::size_t)nC * sizeof(float));
+    state = ringseg;                               // ring carries forward for the next token
+  }
+  ringOut = state;                                 // final ring = [x[T-3],x[T-2],x[T-1]]
 }
 
 
@@ -453,6 +510,35 @@ static std::vector<float> make_x_sequence() {
   return seq;
 }
 
+// Distinct deterministic input sequence for the batched shader: T tokens of
+// xStride FP32 each. First C FP32 = convolution input (bounded signed-uniform,
+// distinct per token via distinct PRNG seed). Remaining xStride-C per row =
+// distinctive deterministic padding (non-participating, never read by the
+// kernel). For xStride == C (Conv C1) there is no padding; the tokens are the
+// same 5*C contiguous sequence as Conv B.
+static std::vector<float> make_x_sequence_n(uint32_t T, uint32_t xStride) {
+  std::vector<float> seq((uint64_t)T * xStride);
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  const uint64_t nInput = (uint64_t)C;
+  const uint64_t nPad = (uint64_t)xStride - nInput;
+  for (uint32_t i = 0; i < T; ++i) {
+    float *tok = seq.data() + (uint64_t)i * xStride;
+    std::mt19937 tr((uint32_t)(0x11110000u + (uint32_t)i));
+    for (uint64_t j = 0; j < nInput; ++j) {
+      tok[j] = 0.2f * (float)uni(tr);
+    }
+    // Distinctive deterministic padding: per-row offset (i+1)*10000 + (j % 1000).
+    for (uint64_t j = 0; j < nPad; ++j) {
+      tok[nInput + j] = (float)(i + 1) * 10000.0f + (float)(j % 1000u);
+    }
+  }
+  return seq;
+}
+
 static void sequence_reference(const float *xSequence, const uint16_t *w,
                                const std::vector<float> &ring0, SeqRef &seq) {
   std::vector<float> state = ring0;
@@ -588,6 +674,183 @@ static SeqResult run_sequence(vk::Gpu &g, const vk::Pipeline &convPipe) {
 }
 
 
+// ---------------------------------------------------------------------------
+// Conv C: batched GDN convolution (src/shaders/gdn_conv_b.comp). One dispatch
+// of T tokens; 8 waves partition [tStart,tEnd) slices; ringOut written by the
+// last wave. Same kernel contract as Conv A/B, different shader + ABI.
+// ---------------------------------------------------------------------------
+struct BatchLayout {
+  guard::GuardedBuffer x, w, ring, y, ringOut;
+};
+
+// Batched buffer payload byte sizes (T tokens, xStride per row).
+static uint64_t bxBytes(uint32_t T, uint32_t xStride) { return (uint64_t)T * xStride * 4; }
+static uint64_t byBytes(uint32_t T) { return (uint64_t)T * C * 4; }
+
+static BatchLayout allocate_batch(vk::Gpu &g, uint32_t T, uint32_t xStride) {
+  BatchLayout l{};
+  l.x = guard::make(g, bxBytes(T, xStride), "x");
+  l.w = guard::make(g, wBytes(), "w");
+  l.ring = guard::make(g, ringBytes(), "ring");
+  l.y = guard::make(g, byBytes(T), "y");
+  l.ringOut = guard::make(g, ringBytes(), "ringOut");  // separate, valid nonzero device address
+  return l;
+}
+
+// Fill w + ring with the same random signed-uniform fixtures as Conv B; clear y;
+// copy the input sequence into x.
+static void fill_batch(const BatchLayout &l, const std::vector<float> &xSequence,
+                       uint32_t T, uint32_t xStride) {
+  auto *ring = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ring.payload));
+  auto *w = reinterpret_cast<uint16_t *>(reinterpret_cast<char *>(l.w.payload));
+  std::memset(reinterpret_cast<char *>(l.y.payload), 0, (std::size_t)byBytes(T));
+
+  auto uni = [](std::mt19937 &r) -> float {
+    uint32_t v = r();
+    int32_t i = (int32_t)(v << 8);
+    return (float)i / 2147483648.0f;
+  };
+  auto round_bf16 = [](float f) -> uint16_t {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(f));
+    return (uint16_t)((bits >> 16) & 0xFFFFu);
+  };
+  std::mt19937 rring(0x22222222u), rw(0x33333333u);
+  for (uint64_t i = 0; i < ringBytes() / 4; ++i) ring[i] = 0.2f * (float)uni(rring);
+  for (uint64_t i = 0; i < wBytes() / 2; ++i) {
+    float fv = 0.15f * (float)uni(rw);
+    w[i] = round_bf16(fv);
+  }
+  std::memcpy(l.x.payload, xSequence.data(), (std::size_t)bxBytes(T, xStride));
+}
+
+struct BatchResult {
+  uint64_t total, out, ring, outMatch, outNonfinite, outNonmatch,
+           ringMatch, ringNonmatch, ringCorrupt,
+           xPreserved, wPreserved, ringInPreserved, guardCorrupt;
+  double maxYErr, maxRingErr, maxErr;
+};
+
+static BatchResult run_batched(vk::Gpu &g, const vk::Pipeline &bPipe,
+                               uint32_t T, uint32_t xStride,
+                               const std::vector<float> &xSequence,
+                               const std::vector<float> &ring0) {
+  BatchLayout l = allocate_batch(g, T, xStride);
+  fill_batch(l, xSequence, T, xStride);
+
+  // Snapshot w + ring BEFORE any GPU dispatch (both are read-only inputs).
+  std::vector<uint16_t> wSnapshot((std::size_t)(wBytes() / 2));
+  std::memcpy(wSnapshot.data(), l.w.payload, (std::size_t)wBytes());
+  const uint64_t nRing = ringBytes() / 4;
+  std::vector<float> ringSnapshot(nRing);
+  std::memcpy(ringSnapshot.data(), l.ring.payload, (std::size_t)(nRing * sizeof(float)));
+
+  // CPU batched reference (independent sequential oracle) computed BEFORE dispatch.
+  std::vector<float> yRef, ringRef;
+  batched_reference(xSequence.data(), reinterpret_cast<const uint16_t *>(reinterpret_cast<char *>(l.w.payload)),
+                    ring0, T, xStride, yRef, ringRef);
+
+  ConvBatchPush p{};
+  p.x = l.x.device;
+  p.w = l.w.device;
+  p.ring = l.ring.device;
+  p.y = l.y.device;
+  p.ringOut = l.ringOut.device;
+  p.C = C;
+  p.qkHeads = QK_HEADS;
+  p.dk = DK;
+  p.T = T;
+  p.xStride = xStride;
+  p.eps = (float)EPS_D;
+
+  // Dispatch batched shader: gx = 64 workgroups, spec {}.
+  g.begin();
+  g.dispatch(bPipe, p, GX, 1u, 1u);
+  g.submit_wait();
+
+  auto *yp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.y.payload));
+  auto *ringOutp = reinterpret_cast<float *>(reinterpret_cast<char *>(l.ringOut.payload));
+  const uint64_t nOut = (uint64_t)T * C;
+
+  uint32_t guardCorrupt = 0;
+  uint32_t pC = 0, sC = 0;
+  // Guards: x, w, ring, y, ringOut (all five).
+  verify_guards(l.x, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.w, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.ring, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.y, pC, sC); guardCorrupt += pC + sC;
+  verify_guards(l.ringOut, pC, sC); guardCorrupt += pC + sC;
+
+  BatchResult r{};
+  r.total = (uint64_t)(nOut + nRing);
+  r.out = r.ring = r.outMatch = r.outNonfinite = r.outNonmatch = 0;
+  r.ringMatch = r.ringNonmatch = r.ringCorrupt = 0;
+  r.xPreserved = r.wPreserved = r.ringInPreserved = 0;
+  r.maxYErr = r.maxRingErr = r.maxErr = 0.0;
+
+  // Input preservation: x still equals the uploaded sequence (bit-for-bit).
+  if (0 == std::memcmp(l.x.payload, xSequence.data(), (std::size_t)bxBytes(T, xStride)))
+    ++r.xPreserved;
+  // Weight preservation: w still equals the pre-dispatch snapshot (bit-for-bit).
+  if (0 == std::memcmp(l.w.payload, wSnapshot.data(), (std::size_t)wBytes()))
+    ++r.wPreserved;
+  // Initial ring preservation: ring still equals the pre-dispatch snapshot.
+  if (0 == std::memcmp(l.ring.payload, ringSnapshot.data(), (std::size_t)(nRing * sizeof(float))))
+    ++r.ringInPreserved;
+
+  // Output acceptance (tolerance).
+  for (uint64_t e = 0; e < nOut; ++e) {
+    double got = yp[e];
+    double exp = yRef[e];
+    if (!std::isfinite(got)) {
+      ++r.outNonfinite;
+    } else {
+      double diff = std::abs(got - exp);
+      if (diff > r.maxYErr) r.maxYErr = diff;
+      if (diff > r.maxErr) r.maxErr = diff;
+      if (!within_tol(got, exp)) ++r.outNonmatch; else ++r.outMatch;
+    }
+  }
+
+  // RingOut acceptance: bit-for-bit equality against the CPU final ring.
+  if (0 == std::memcmp(ringOutp, ringRef.data(), (std::size_t)(nRing * sizeof(float)))) {
+    r.ringMatch = (uint64_t)nRing;
+  } else {
+    r.ringNonmatch = (uint64_t)nRing;
+    for (uint64_t e = 0; e < nRing; ++e) {
+      double got = ringOutp[e];
+      if (!std::isfinite(got)) {
+        ++r.ringCorrupt;
+      } else {
+        double exp = ringRef[e];
+        double diff = std::abs(got - exp);
+        if (diff > r.maxRingErr) r.maxRingErr = diff;
+        if (diff > r.maxErr) r.maxErr = diff;
+      }
+    }
+  }
+
+  r.guardCorrupt = guardCorrupt;
+
+  std::printf("ornith_gdn_conv[C%d]: out=%llu ring=%llu outMatch=%llu outNonfinite=%llu "
+              "outNonmatch=%llu ringMatch=%llu ringNonmatch=%llu ringCorrupt=%llu "
+              "xPreserved=%llu wPreserved=%llu ringInPreserved=%llu guardCorrupt=%llu "
+              "maxYErr=%g maxRingErr=%g maxErr=%g\n",
+              T, (unsigned long long)nOut, (unsigned long long)nRing, r.outMatch, r.outNonfinite,
+              r.outNonmatch, r.ringMatch, r.ringNonmatch, r.ringCorrupt, r.xPreserved, r.wPreserved,
+              r.ringInPreserved, (unsigned long long)guardCorrupt, r.maxYErr, r.maxRingErr, r.maxErr);
+
+  g.free(l.x.base); g.free(l.w.base); g.free(l.ring.base); g.free(l.y.base);
+  g.free(l.ringOut.base);
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// main: enumerate 780M, build gdn_conv + gdn_conv_b pipelines, run Conv A,
+// Conv B, Conv C1, Conv C2, verify, exit 0/1.
+// ---------------------------------------------------------------------------
+
+
 int main(int argc, char **argv) {
   const std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
   const std::filesystem::path spvDir = (argc > 1 && argv[1] && argv[1][0])
@@ -617,20 +880,58 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  const std::vector<uint32_t> spec{};   // no specialization for gdn_conv
+  const std::vector<uint32_t> spec{};   // no specialization for gdn_conv / gdn_conv_b
   const auto convPipe = g.pipeline(spvDir / "gdn_conv.spv", sizeof(ConvPush), spec);
   if (convPipe.pipeline == VK_NULL_HANDLE) {
-    std::fprintf(stderr, "ornith_gdn_conv: ERROR: pipeline creation failed\n");
+    std::fprintf(stderr, "ornith_gdn_conv: ERROR: gdn_conv pipeline creation failed\n");
+    return 2;
+  }
+  const auto bPipe = g.pipeline(spvDir / "gdn_conv_b.spv", sizeof(ConvBatchPush), spec);
+  if (bPipe.pipeline == VK_NULL_HANDLE) {
+    std::fprintf(stderr, "ornith_gdn_conv: ERROR: gdn_conv_b pipeline creation failed\n");
     return 2;
   }
 
+  // Initial ring (random signed-uniform, same fixture as Conv B). Carried
+  // forward by the sequential oracle and used as the batched shader's history.
+  std::vector<float> ring0;
+  {
+    std::vector<float> ring((uint64_t)3 * C);
+    auto uni = [](std::mt19937 &r) -> float {
+      uint32_t v = r();
+      int32_t i = (int32_t)(v << 8);
+      return (float)i / 2147483648.0f;
+    };
+    std::mt19937 rring(0x22222222u);
+    for (uint64_t i = 0; i < ringBytes() / 4; ++i) ring[i] = 0.2f * (float)uni(rring);
+    ring0 = ring;
+  }
+
+  // Conv A + Conv B baseline (both must PASS).
   RunResult rA = run_once(g, convPipe);
   SeqResult rB = run_sequence(g, convPipe);
   bool okA = (rA.guardCorrupt == 0) && (rA.nonfinite == 0) && (rA.nonmatch == 0);
   bool okB = (rB.guardCorrupt == 0) && (rB.yNonfinite == 0) && (rB.yNonmatch == 0) &&
              (rB.ringNonmatch == 0) && (rB.xPreserved == 5) && (rB.wPreserved == 5);
-  std::printf("ornith_gdn_conv: Conv A %s  Conv B %s\n", okA ? "PASS" : "FAIL",
-              okB ? "PASS" : "FAIL");
-  std::printf("ornith_gdn_conv: %s\n", (okA && okB) ? "PASS" : "FAIL");
-  return (okA && okB) ? 0 : 1;
+
+  // Conv C1: T=5, xStride=8192=C (5*C contiguous, no padding).
+  std::vector<float> xSeqC1 = make_x_sequence_n(5u, 8192u);
+  BatchResult rC1 = run_batched(g, bPipe, 5u, 8192u, xSeqC1, ring0);
+  bool okC1 = (rC1.guardCorrupt == 0) && (rC1.outNonfinite == 0) && (rC1.outNonmatch == 0) &&
+              (rC1.ringNonmatch == 0) && (rC1.xPreserved == 1) && (rC1.wPreserved == 1) &&
+              (rC1.ringInPreserved == 1);
+
+  // Conv C2: T=17, xStride=12288 (17 distinct vectors, 4096 padding per row).
+  std::vector<float> xSeqC2 = make_x_sequence_n(17u, 12288u);
+  BatchResult rC2 = run_batched(g, bPipe, 17u, 12288u, xSeqC2, ring0);
+  bool okC2 = (rC2.guardCorrupt == 0) && (rC2.outNonfinite == 0) && (rC2.outNonmatch == 0) &&
+              (rC2.ringNonmatch == 0) && (rC2.xPreserved == 1) && (rC2.wPreserved == 1) &&
+              (rC2.ringInPreserved == 1);
+
+  std::printf("ornith_gdn_conv: Conv A %s  Conv B %s  Conv C1 %s  Conv C2 %s\n",
+              okA ? "PASS" : "FAIL", okB ? "PASS" : "FAIL",
+              okC1 ? "PASS" : "FAIL", okC2 ? "PASS" : "FAIL");
+  std::printf("ornith_gdn_conv: %s\n",
+              (okA && okB && okC1 && okC2) ? "PASS" : "FAIL");
+  return (okA && okB && okC1 && okC2) ? 0 : 1;
 }
